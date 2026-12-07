@@ -1,0 +1,21 @@
+[package]
+name = "cliphop-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+argon2 = "0.6.0"
+hex = "0.4.3"
+hmac = "0.13.0"
+iroh = "1.6.0"
+iroh-mdns-address-lookup = "0.6.1"
+rand = "0.10.4"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = "0.7.20"
+tracing = "0.1.44"
+walkdir = "2.5.1"

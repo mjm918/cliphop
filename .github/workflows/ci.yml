@@ -1,0 +1,75 @@
+name: CI
+
+# On every change: build the app on Mac, Linux and Windows, run the tests, then
+# run two copies of the app on the build machine and check that they share the
+# clipboard.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+          - name: Linux
+            os: ubuntu-22.04
+          - name: Windows
+            os: windows-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev patchelf xvfb xclip dbus-x11
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install page packages
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the pages
+        run: pnpm build
+
+      - name: Run the tests
+        run: cargo test --workspace
+
+      - name: Build the app (test build)
+        run: pnpm tauri build --debug --no-bundle
+
+      - name: Two copies of the app share the clipboard
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a dbus-run-session -- bash scripts/ci-smoke.sh target/debug/cliphop
+          else
+            bash scripts/ci-smoke.sh target/debug/cliphop
+          fi
