@@ -665,9 +665,11 @@ name = "cliphop"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "block2",
  "clipboard-rs",
  "cliphop-core",
  "gethostname",
+ "objc2",
  "objc2-app-kit",
  "serde",
  "serde_json",

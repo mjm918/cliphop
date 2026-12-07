@@ -134,7 +134,7 @@ pub fn run() {
             }
             // Clicking anywhere else puts the panel away.
             (windows::MAIN, WindowEvent::Focused(false)) => {
-                windows::main_blurred(window.app_handle());
+                windows::main_blurred(window.app_handle(), windows::Away::LostKeyboard);
             }
             (windows::MAIN, WindowEvent::ThemeChanged(_)) => {
                 if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
@@ -202,7 +202,7 @@ pub fn run() {
         RunEvent::Ready => windows::show_at_start(app),
         // Mac: opening the app again while it runs brings the panel back.
         #[cfg(target_os = "macos")]
-        RunEvent::Reopen { .. } => windows::show_main(app),
+        RunEvent::Reopen { .. } => windows::reopened(app),
         // No window is ever really closed, but if the system asks: stay in the tray.
         RunEvent::ExitRequested {
             code: None, api, ..

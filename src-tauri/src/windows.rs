@@ -4,6 +4,10 @@
 //! opens when the icon is clicked and goes away when you click somewhere
 //! else. There is no other window.
 //!
+//! On the Mac it is a real panel, the kind of window menu bar apps use: it
+//! takes the keyboard while the app in front stays in front, and it shows
+//! over an app that fills the whole screen. See `make_panel`.
+//!
 //! Linux: trays there do not report clicks or where the icon is, so the
 //! screen is a normal window and the tray icon shows a small menu.
 
@@ -38,6 +42,18 @@ const PANEL_RADIUS: f64 = 16.0;
 /// How long the panel takes to fade in and out (Mac).
 const FADE_IN: Duration = Duration::from_millis(160);
 const FADE_OUT: Duration = Duration::from_millis(120);
+/// A click on the tray icon while the panel is open first closes the panel
+/// (the click lands outside it). For this long after such a close, a click
+/// on the icon does not open it again.
+const CLOSE_GUARD: Duration = Duration::from_millis(500);
+/// Clicks on the tray icon closer together than this count as one, so a
+/// double click opens the panel and leaves it open.
+const CLICK_GAP: Duration = Duration::from_millis(400);
+/// Mac: for this long after the panel opens, losing the keyboard does not
+/// close it. The click that opened it is still being dealt with by the
+/// system then, and the keyboard can move about. A real click somewhere
+/// else is seen on its own and closes the panel at any time.
+const OPEN_GUARD: Duration = Duration::from_millis(400);
 /// Bigger than the hint itself, to leave room for its shadow.
 const HUD_SIZE: (f64, f64) = (520.0, 110.0);
 /// How long the hint stays up, with its fade in and out.
@@ -49,8 +65,22 @@ static ANCHOR: Mutex<Option<(f64, f64, f64, f64)>> = Mutex::new(None);
 /// Set when the tray icon was just clicked: the click said where the icon is,
 /// so there is no need to ask.
 static CLICKED: AtomicBool = AtomicBool::new(false);
-/// When the panel last closed because it lost focus.
+/// When the panel last closed because something else was clicked.
 static PANEL_CLOSED: Mutex<Option<Instant>> = Mutex::new(None);
+/// When the tray icon was last clicked.
+static LAST_CLICK: Mutex<Option<Instant>> = Mutex::new(None);
+/// When the panel last opened.
+static PANEL_OPENED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How the app learned that the person turned to something else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Away {
+    /// The panel had the keyboard and lost it.
+    LostKeyboard,
+    /// Something outside the app was clicked (Mac).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ClickOutside,
+}
 /// Whether the panel is meant to be open. The window itself lags behind by
 /// the length of a fade.
 static PANEL_OPEN: AtomicBool = AtomicBool::new(false);
@@ -125,6 +155,8 @@ pub fn create_main(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     apply_glass(&window);
     if PANEL {
         float_over_full_screen(&window);
+        make_panel(&window);
+        watch_outside_clicks(app);
     }
     Ok(window)
 }
@@ -183,8 +215,9 @@ fn show(app: &AppHandle, focus: bool) {
             return;
         }
 
-        PANEL_TURN.fetch_add(1, Ordering::SeqCst);
+        let turn = PANEL_TURN.fetch_add(1, Ordering::SeqCst) + 1;
         let was_open = PANEL_OPEN.swap(true, Ordering::SeqCst);
+        tracing::debug!(focus, was_open, "showing the panel");
         place_panel(&handle, &window);
         if !was_open {
             // The page plays its opening motion. It is told before the
@@ -192,13 +225,53 @@ fn show(app: &AppHandle, focus: bool) {
             // starts with the first frame the person sees.
             let _ = handle.emit("panel-open", ());
             set_alpha(&window, 0.0);
+            *lock(&PANEL_OPENED) = Some(Instant::now());
         }
-        let _ = window.show();
-        if focus {
-            let _ = window.set_focus();
-        }
+        bring_up(&window, focus);
         fade(&window, 1.0, FADE_IN);
+
+        // The fade is the system's to run. Should it ever not finish, the
+        // panel must still end up fully there.
+        if cfg!(target_os = "macos") {
+            let later = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(FADE_IN + Duration::from_millis(80)).await;
+                let again = later.clone();
+                let _ = later.run_on_main_thread(move || {
+                    if PANEL_TURN.load(Ordering::SeqCst) != turn {
+                        return;
+                    }
+                    if let Some(window) = again.get_webview_window(MAIN) {
+                        set_alpha(&window, 1.0);
+                    }
+                });
+            });
+        }
     });
+}
+
+/// Puts the panel on screen, with or without the keyboard.
+#[cfg(target_os = "macos")]
+fn bring_up(window: &WebviewWindow, focus: bool) {
+    let Some(ns_window) = ns_window(window) else {
+        return;
+    };
+    // Asked of the system directly, and the app is never made the active
+    // one: a panel takes the keyboard on its own. Making the app active is
+    // only allowed at some moments, so it cannot be counted on.
+    if focus {
+        ns_window.makeKeyAndOrderFront(None);
+    } else {
+        ns_window.orderFrontRegardless();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bring_up(window: &WebviewWindow, focus: bool) {
+    let _ = window.show();
+    if focus {
+        let _ = window.set_focus();
+    }
 }
 
 /// Puts the screen away. The session keeps going.
@@ -215,6 +288,7 @@ pub fn hide_main(app: &AppHandle) {
         if !PANEL_OPEN.swap(false, Ordering::SeqCst) {
             return;
         }
+        tracing::debug!("hiding the panel");
         let turn = PANEL_TURN.fetch_add(1, Ordering::SeqCst) + 1;
         if !cfg!(target_os = "macos") {
             let _ = window.hide();
@@ -240,17 +314,28 @@ pub fn hide_main(app: &AppHandle) {
 
 /// The tray icon was clicked: open the panel under it, or close it.
 fn toggle_panel(app: &AppHandle, tray: Rect) {
+    {
+        let mut last = lock(&LAST_CLICK);
+        if last.is_some_and(|at| at.elapsed() < CLICK_GAP) {
+            tracing::debug!("tray click: too soon after the last one, left alone");
+            return;
+        }
+        *last = Some(Instant::now());
+    }
     if PANEL_OPEN.load(Ordering::SeqCst) {
+        tracing::debug!("tray click: closing the panel");
         hide_main(app);
         return;
     }
-    // Clicking the tray icon while the panel is open first takes focus from
-    // it, which closes it. That same click must not open it again.
-    let just_closed =
-        lock(&PANEL_CLOSED).is_some_and(|at| at.elapsed() < Duration::from_millis(300));
+    // Clicking the tray icon while the panel is open is first of all a click
+    // outside the panel, which closes it. That same click must not open it
+    // again.
+    let just_closed = lock(&PANEL_CLOSED).is_some_and(|at| at.elapsed() < CLOSE_GUARD);
     if just_closed {
+        tracing::debug!("tray click: it has just closed the panel, left alone");
         return;
     }
+    tracing::debug!("tray click: opening the panel");
     if let Some(place) = in_pixels(app, tray) {
         *lock(&ANCHOR) = Some(place);
         CLICKED.store(true, Ordering::SeqCst);
@@ -347,16 +432,33 @@ fn place_panel(app: &AppHandle, window: &WebviewWindow) {
 }
 
 /// The screen lost focus: the person clicked somewhere else.
-pub fn main_blurred(app: &AppHandle) {
+pub fn main_blurred(app: &AppHandle, cause: Away) {
     if !PANEL || test_run() || !PANEL_OPEN.load(Ordering::SeqCst) {
         return;
     }
     // A computer is waiting for "Allow": keep the question in view.
     if someone_waiting(app) {
+        tracing::debug!(
+            ?cause,
+            "the panel stays: a computer is waiting for an answer"
+        );
         return;
     }
+    let just_opened = lock(&PANEL_OPENED).is_some_and(|at| at.elapsed() < OPEN_GUARD);
+    if cfg!(target_os = "macos") && cause == Away::LostKeyboard && just_opened {
+        tracing::debug!(?cause, "the panel stays: it has only just opened");
+        return;
+    }
+    tracing::debug!(?cause, "putting the panel away");
     *lock(&PANEL_CLOSED) = Some(Instant::now());
     hide_main(app);
+}
+
+/// Mac: the app was opened again while it runs. Shows the panel.
+#[cfg(target_os = "macos")]
+pub fn reopened(app: &AppHandle) {
+    tracing::debug!("the app was opened again");
+    show_main(app);
 }
 
 /// The last waiting computer was answered or went away. If the panel was
@@ -439,6 +541,111 @@ fn fade(window: &WebviewWindow, alpha: f64, time: Duration) {
 
 #[cfg(not(target_os = "macos"))]
 fn fade(_window: &WebviewWindow, _alpha: f64, _time: Duration) {}
+
+/// Mac only: turns the app's window into a panel, the kind of window menu
+/// bar apps use. Must run on the main thread (window setup does).
+///
+/// A panel can take the keyboard while another app stays the active one. An
+/// ordinary window cannot: its app has to become the active one first, and
+/// the system allows that only at some moments. When it did not, the window
+/// showed without the keyboard, so it never lost the keyboard either and
+/// stayed up when something else was clicked.
+#[cfg(target_os = "macos")]
+fn make_panel(window: &WebviewWindow) {
+    use objc2::{
+        runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
+        sel,
+    };
+    use objc2_app_kit::NSWindowStyleMask;
+
+    extern "C-unwind" fn yes(_: &AnyObject, _: Sel) -> Bool {
+        Bool::YES
+    }
+    extern "C-unwind" fn no(_: &AnyObject, _: Sel) -> Bool {
+        Bool::NO
+    }
+
+    let Some(ns_window) = ns_window(window) else {
+        return;
+    };
+    let object: &AnyObject = ns_window;
+    let name = c"ClipHopPanel";
+    let class = AnyClass::get(name).or_else(|| {
+        let panel = AnyClass::get(c"NSPanel")?;
+        let mut builder = ClassBuilder::new(name, panel)?;
+        // The window was made with a little room of its own past what a
+        // plain window needs, and the window library still keeps its notes
+        // there. The panel gets the same room, so the two are the same size
+        // and nothing else ever lands on those notes.
+        let word = std::mem::size_of::<usize>();
+        let room = object
+            .class()
+            .instance_size()
+            .checked_sub(panel.instance_size())?;
+        if room % word != 0 {
+            return None;
+        }
+        for index in 0..room / word {
+            let name = std::ffi::CString::new(format!("clipHopRoom{index}")).ok()?;
+            builder.add_ivar::<usize>(&name);
+        }
+        // SAFETY: both are methods of every window that take nothing and
+        // answer yes or no, which is what these functions do.
+        unsafe {
+            builder.add_method(
+                sel!(canBecomeKeyWindow),
+                yes as extern "C-unwind" fn(_, _) -> _,
+            );
+            builder.add_method(
+                sel!(canBecomeMainWindow),
+                no as extern "C-unwind" fn(_, _) -> _,
+            );
+        }
+        Some(builder.register())
+    });
+    // The panel must be exactly the size the window was made with. This is
+    // checked, not assumed: if it is not so, the window stays as it is.
+    let class = class.filter(|class| class.instance_size() == object.class().instance_size());
+    let Some(class) = class else {
+        tracing::warn!("could not make the window a panel; it stays a plain window");
+        return;
+    };
+    // SAFETY: a panel is a window, so every message the window gets from
+    // here on is one a panel answers too, and the check above says the two
+    // are the same size. The window is not yet shown.
+    unsafe { AnyObject::set_class(object, class) };
+    ns_window.setStyleMask(ns_window.styleMask() | NSWindowStyleMask::NonactivatingPanel);
+    // Panels hide when their app is not the active one. This app never is.
+    ns_window.setHidesOnDeactivate(false);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn make_panel(_window: &WebviewWindow) {}
+
+/// Mac only: a click anywhere outside the app puts the panel away. Losing
+/// the keyboard does that too, but a panel that was shown quietly never had
+/// the keyboard to lose.
+#[cfg(target_os = "macos")]
+fn watch_outside_clicks(app: &AppHandle) {
+    use std::ptr::NonNull;
+
+    use block2::RcBlock;
+    use objc2_app_kit::{NSEvent, NSEventMask};
+
+    let handle = app.clone();
+    let on_click = RcBlock::new(move |_event: NonNull<NSEvent>| {
+        main_blurred(&handle, Away::ClickOutside);
+    });
+    let watcher = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+        NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown,
+        &on_click,
+    );
+    // Watches for as long as the app runs.
+    std::mem::forget(watcher);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn watch_outside_clicks(_app: &AppHandle) {}
 
 /// Mac only: the system's own window behind a Tauri window.
 #[cfg(target_os = "macos")]
@@ -554,6 +761,14 @@ pub fn create_tray(app: &AppHandle) -> tauri::Result<()> {
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button,
+                button_state,
+                ..
+            } = &event
+            {
+                tracing::debug!(?button, ?button_state, "tray icon");
+            }
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
