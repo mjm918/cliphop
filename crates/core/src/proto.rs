@@ -20,6 +20,10 @@ pub const MAX_INLINE_TEXT: usize = 4 * 1024 * 1024;
 /// Most files or folders allowed in one clip.
 pub const MAX_ENTRIES: usize = 50_000;
 
+/// Most bytes in one clip. Far more than anyone copies, and small enough
+/// that adding a few of these together can never overflow.
+pub const MAX_CLIP_BYTES: u64 = 1 << 40;
+
 /// Longest single file or folder name, in bytes. Every system we run on can
 /// store a name this long.
 pub const MAX_NAME_BYTES: usize = 255;
@@ -159,7 +163,9 @@ impl ClipMsg {
 
     /// Total bytes that travel on the blob stream.
     pub fn blob_size(&self) -> u64 {
-        self.image.as_ref().map_or(0, |i| i.size) + self.files.as_ref().map_or(0, |f| f.total)
+        let image = self.image.as_ref().map_or(0, |i| i.size);
+        let files = self.files.as_ref().map_or(0, |f| f.total);
+        image.saturating_add(files)
     }
 }
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
 import {
   api,
+  onOpenJoin,
   startOnJoin,
   windowControls,
   type AppState,
@@ -33,6 +34,9 @@ export function MainWindow() {
   useEffect(() => {
     document.documentElement.dataset.os = state.os;
   }, [state.os]);
+
+  // "Join with a Code" in the tray panel lands on the code entry screen.
+  useEffect(() => onOpenJoin(() => setJoining(true)), []);
 
   useEffect(() => {
     if (state.phase === "connecting" || state.phase === "pending") setJoining(true);
@@ -89,7 +93,7 @@ export function MainWindow() {
 function Toolbar(props: { os: Os; title: string; onBack?: () => void; status: ReactNode }) {
   return (
     <header className="toolbar" data-tauri-drag-region>
-      {props.os === "macos" ? <div className="lights-space" /> : <Lights />}
+      {props.os === "macos" ? <div className="lights-space" /> : <Lights os={props.os} />}
       {props.onBack && (
         <button type="button" className="icon-button back" aria-label="Back" onClick={props.onBack}>
           <Back />
@@ -102,7 +106,10 @@ function Toolbar(props: { os: Os; title: string; onBack?: () => void; status: Re
 }
 
 /** The red, yellow and green buttons, drawn by us on Windows and Linux. */
-function Lights() {
+function Lights({ os }: { os: Os }) {
+  // Windows has no taskbar button to minimize to, so yellow hides the window
+  // into the tray, the same as red.
+  const tuckAway = os === "windows" ? windowControls.hide : windowControls.minimize;
   return (
     <div className="lights">
       <button type="button" className="light light-close" aria-label="Close" onClick={() => void windowControls.close()}>
@@ -110,7 +117,7 @@ function Lights() {
           <path d="M3.6 3.6l4.8 4.8M8.4 3.6l-4.8 4.8" />
         </svg>
       </button>
-      <button type="button" className="light light-min" aria-label="Minimize" onClick={() => void windowControls.minimize()}>
+      <button type="button" className="light light-min" aria-label={os === "windows" ? "Hide" : "Minimize"} onClick={() => void tuckAway()}>
         <svg viewBox="0 0 12 12" aria-hidden="true">
           <path d="M3 6h6" />
         </svg>

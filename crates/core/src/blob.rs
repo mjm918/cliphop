@@ -14,8 +14,8 @@ use tokio::{
 };
 
 use crate::proto::{
-    ClipMsg, FileEntry, FilesMeta, ImageMeta, MAX_ENTRIES, bad_name_char, image_size_ok,
-    read_frame, safe_name, safe_rel_path, write_frame,
+    ClipMsg, FileEntry, FilesMeta, ImageMeta, MAX_CLIP_BYTES, MAX_ENTRIES, bad_name_char,
+    image_size_ok, read_frame, safe_name, safe_rel_path, write_frame,
 };
 
 const CHUNK: usize = 256 * 1024;
@@ -128,6 +128,9 @@ pub fn plan_files(paths: &[PathBuf]) -> Result<(FilesMeta, Vec<PathBuf>)> {
     if entries.is_empty() {
         bail!("nothing to send");
     }
+    if total > MAX_CLIP_BYTES {
+        bail!("Too much to send at once.");
+    }
     Ok((
         FilesMeta {
             entries,
@@ -227,6 +230,9 @@ pub fn validate_clip(clip: &ClipMsg) -> Result<()> {
         }
         if sum != files.total {
             bail!("file sizes do not add up");
+        }
+        if files.total > MAX_CLIP_BYTES {
+            bail!("too much in one clip");
         }
         if files.top.is_empty() {
             bail!("no top-level names");
@@ -677,6 +683,18 @@ mod tests {
         let mut wrong_total = with("a.txt", "a.txt");
         wrong_total.files.as_mut().unwrap().total = 99;
         assert!(validate_clip(&wrong_total).is_err());
+
+        // Sizes that are honest sums but absurdly large.
+        let mut huge = with("a.txt", "a.txt");
+        huge.files.as_mut().unwrap().entries[0].size = u64::MAX;
+        huge.files.as_mut().unwrap().total = u64::MAX;
+        assert!(validate_clip(&huge).is_err());
+        huge.image = Some(ImageMeta {
+            size: 100,
+            width: 10,
+            height: 10,
+        });
+        assert_eq!(huge.blob_size(), u64::MAX);
 
         let bad_id = ClipMsg {
             id: "../x".into(),

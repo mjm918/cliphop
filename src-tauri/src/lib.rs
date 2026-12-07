@@ -77,10 +77,21 @@ async fn send_waiting(engine: Shared<'_>, id: String) -> Result<(), String> {
     engine.send_waiting(&id).await.map_err(message)
 }
 
+/// Brings up the main window. With `join`, it opens on the screen where the
+/// code is typed.
 #[tauri::command]
-fn show_main(app: AppHandle) {
+fn show_main(app: AppHandle, join: Option<bool>) {
     windows::hide_popover(&app);
-    windows::show_main(&app);
+    if join == Some(true) {
+        windows::show_join(&app);
+    } else {
+        windows::show_main(&app);
+    }
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -117,6 +128,7 @@ pub fn run() {
             copy_code,
             send_waiting,
             show_main,
+            quit_app,
             popover_height,
         ])
         .on_window_event(|window, event| match (window.label(), event) {
@@ -137,6 +149,12 @@ pub fn run() {
             _ => {}
         })
         .setup(|app| {
+            // Mac: the app lives in the menu bar, with no Dock icon. The
+            // packaged app says so in its Info.plist too, so the icon never
+            // even flashes; this covers runs that are not packaged.
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
             let handle = app.handle().clone();
             let engine = Engine::new(handle.clone(), engine::dirs(&handle)?);
             app.manage(engine.clone());
@@ -185,7 +203,10 @@ pub fn run() {
         .expect("ClipHop could not start");
 
     app.run(|app, event| match event {
-        // Mac: clicking the Dock icon brings the window back.
+        // An app with no Dock icon is not brought forward by the system when
+        // it opens, so it does that itself.
+        RunEvent::Ready => windows::show_main(app),
+        // Mac: opening the app again while it runs brings the window back.
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => windows::show_main(app),
         // No window is ever really closed, but if the system asks: stay in the tray.

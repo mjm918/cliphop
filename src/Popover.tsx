@@ -27,6 +27,13 @@ export function Popover() {
   }, []);
 
   const inSession = state.phase === "hosting" || state.phase === "joined" || state.phase === "reconnecting";
+  const idle = state.phase === "idle";
+
+  // The big code and the "waiting" screen are in the main window.
+  const startHere = () => {
+    void api.start().catch(() => {});
+    void api.showMain();
+  };
   const online = state.devices.filter((d) => d.online).length;
   const recent = state.clips.slice(0, 3);
 
@@ -43,8 +50,12 @@ export function Popover() {
                   ? "Reconnecting…"
                   : `${online} ${online === 1 ? "computer" : "computers"} · ${state.code}`}
               </>
-            ) : (
+            ) : idle ? (
               "No session"
+            ) : state.phase === "starting" ? (
+              "Starting…"
+            ) : (
+              "Joining…"
             )}
           </div>
         </div>
@@ -84,17 +95,29 @@ export function Popover() {
           <Switch on={state.sharing} label="Share my clipboard" onChange={(on) => void api.setSharing(on)} />
         </div>
       )}
+      {idle && (
+        <>
+          <button type="button" className="pop-item" onClick={startHere}>
+            Start a Session
+          </button>
+          <button type="button" className="pop-item" onClick={() => void api.showMain(true)}>
+            Join with a Code…
+          </button>
+          <div className="pop-line" aria-hidden="true" />
+        </>
+      )}
       <button type="button" className="pop-item" onClick={() => void api.showMain()}>
         Open ClipHop
       </button>
+      <div className="pop-line" aria-hidden="true" />
       {inSession && (
-        <>
-          <div className="pop-line" aria-hidden="true" />
-          <button type="button" className="pop-item danger" onClick={() => void api.end()}>
-            {state.hosting ? "End Session" : "Leave Session"}
-          </button>
-        </>
+        <button type="button" className="pop-item danger" onClick={() => void api.end()}>
+          {state.hosting ? "End Session" : "Leave Session"}
+        </button>
       )}
+      <button type="button" className="pop-item" onClick={() => void api.quit()}>
+        Quit ClipHop
+      </button>
     </div>
   );
 }

@@ -79,6 +79,11 @@ pub fn create_main(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     #[cfg(not(target_os = "macos"))]
     let builder = builder.decorations(false).transparent(true).shadow(true);
 
+    // Windows: the app lives in the tray, so no taskbar button. Linux keeps
+    // its button: some Linux desktops show no tray at all.
+    #[cfg(target_os = "windows")]
+    let builder = builder.skip_taskbar(true);
+
     let window = builder.build()?;
     apply_glass(&window);
     Ok(window)
@@ -92,8 +97,14 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
+/// Brings up the main window on the screen where the code is typed.
+pub fn show_join(app: &AppHandle) {
+    show_main(app);
+    let _ = app.emit("open-join", ());
+}
+
 /// Asks for the person's eye when the window cannot come to the front by
-/// itself: the Dock icon bounces, or the taskbar button flashes.
+/// itself. Where the app has a taskbar button (Linux), it flashes.
 pub fn ask_attention(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN) {
         let _ = window.request_user_attention(Some(tauri::UserAttentionType::Critical));

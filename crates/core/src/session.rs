@@ -34,8 +34,8 @@ use crate::{
     },
     code::{SessionCode, check_proof, derive_keys, join_proof},
     proto::{
-        ALPN, ClipMsg, DeviceInfo, ImageMeta, MAX_INLINE_TEXT, Msg, RejectReason, read_frame,
-        write_frame,
+        ALPN, ClipMsg, DeviceInfo, ImageMeta, MAX_INLINE_TEXT, Msg, RejectReason, image_size_ok,
+        read_frame, write_frame,
     },
 };
 
@@ -213,6 +213,29 @@ struct Inner {
     cancel: CancellationToken,
     state: Mutex<State>,
     next_no: AtomicU64,
+    /// Bytes promised to transfers that are still coming in.
+    incoming: AtomicU64,
+}
+
+/// Counts a transfer's bytes as "on their way" for as long as it lives.
+struct Promised<'a> {
+    counter: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl<'a> Promised<'a> {
+    /// Adds the bytes and also returns what the other running transfers
+    /// were already promised.
+    fn new(counter: &'a AtomicU64, bytes: u64) -> (Self, u64) {
+        let others = counter.fetch_add(bytes, Ordering::SeqCst);
+        (Self { counter, bytes }, others)
+    }
+}
+
+impl Drop for Promised<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -268,6 +291,7 @@ impl Session {
             cancel: CancellationToken::new(),
             state: Mutex::new(State::default()),
             next_no: AtomicU64::new(1),
+            incoming: AtomicU64::new(0),
         });
         inner.emit(Event::Phase(Phase::Hosting));
         inner.emit(Event::Roster(inner.roster()));
@@ -304,6 +328,7 @@ impl Session {
             cancel: CancellationToken::new(),
             state: Mutex::new(State::default()),
             next_no: AtomicU64::new(1),
+            incoming: AtomicU64::new(0),
         });
         inner.emit(Event::Phase(Phase::Connecting));
         tokio::spawn(member_loop(inner.clone()));
@@ -361,6 +386,10 @@ impl Session {
                 .html
                 .filter(|h| !h.is_empty() && h.len() <= MAX_INLINE_TEXT / 2);
             if let Some(image) = local.image {
+                // The other computers would refuse it, so say so here.
+                if !image_size_ok(image.width, image.height) {
+                    bail!("This picture is too large to share.");
+                }
                 let size = tokio::fs::metadata(&image.png_path)
                     .await
                     .context("cannot read the copied image")?
@@ -697,13 +726,14 @@ async fn serve_member(inner: Arc<Inner>, incoming: Incoming) -> Result<()> {
 
     // `Some(true)`: the member said goodbye. `Some(false)`: we are stopping.
     // `None`: the link broke; the reason for the close tells which it was.
+    let mut inbox = whole_frames(recv);
     let said = loop {
         tokio::select! {
-            msg = read_frame::<_, Msg>(&mut recv) => match msg {
-                Ok(Some(Msg::Clip { clip })) => host_on_text_clip(&inner, &id, &name, clip),
-                Ok(Some(Msg::Bye)) => break Some(true),
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break None,
+            msg = inbox.recv() => match msg {
+                Some(Ok(Some(Msg::Clip { clip }))) => host_on_text_clip(&inner, &id, &name, clip),
+                Some(Ok(Some(Msg::Bye))) => break Some(true),
+                Some(Ok(Some(_))) => {}
+                Some(Ok(None)) | Some(Err(_)) | None => break None,
             },
             out = rx.recv() => {
                 let Some(out) = out else { break Some(false) };
@@ -760,6 +790,24 @@ async fn reject(send: &mut iroh::endpoint::SendStream, conn: &Connection, reason
     conn.close(code.into(), b"rejected");
 }
 
+/// Reads the control stream on a task of its own and hands over whole
+/// messages. A loop that also waits for other things can then turn away at
+/// any moment without throwing away a message that is half read, which
+/// would leave the rest of the stream unreadable.
+fn whole_frames(mut recv: RecvStream) -> mpsc::Receiver<Result<Option<Msg>>> {
+    let (tx, rx) = mpsc::channel(16);
+    tokio::spawn(async move {
+        loop {
+            let frame = read_frame::<_, Msg>(&mut recv).await;
+            let last = !matches!(frame, Ok(Some(_)));
+            if tx.send(frame).await.is_err() || last {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 /// The reason number the other side gave when it closed the link. `None` when
 /// the link is still up after a short wait, or went down some other way.
 async fn close_code(conn: &Connection) -> Option<u32> {
@@ -813,10 +861,9 @@ async fn member_loop(inner: Arc<Inner>) {
 
     let reason = loop {
         let mut joined_now = false;
-        let result = tokio::select! {
-            _ = inner.cancel.cancelled() => Ok(Exit::Left),
-            r = member_once(&inner, &mut joined_now) => r,
-        };
+        // `member_once` watches for "leave" itself at every step. It must not
+        // be cut short from here: leaving has a goodbye to finish.
+        let result = member_once(&inner, &mut joined_now).await;
         inner.lock().link = None;
         if joined_now {
             ever_joined = true;
@@ -861,9 +908,12 @@ async fn member_loop(inner: Arc<Inner>) {
 /// One attempt: dial the host, get let in, then pass messages until the link
 /// drops or the session ends.
 async fn member_once(inner: &Arc<Inner>, joined: &mut bool) -> Result<Exit> {
-    let conn = timeout(DIAL_TIMEOUT, inner.endpoint.connect(inner.host_id, ALPN))
-        .await
-        .map_err(|_| anyhow!("dial timed out"))??;
+    let conn = tokio::select! {
+        _ = inner.cancel.cancelled() => return Ok(Exit::Left),
+        dialed = timeout(DIAL_TIMEOUT, inner.endpoint.connect(inner.host_id, ALPN)) => {
+            dialed.map_err(|_| anyhow!("dial timed out"))??
+        }
+    };
     let mut exit = member_link(inner, &conn, joined).await;
 
     // The link broke before we were told why. If the host closed it on
@@ -908,7 +958,12 @@ async fn member_link(inner: &Arc<Inner>, conn: &Connection, joined: &mut bool) -
     .await?;
 
     let roster = loop {
-        let msg: Option<Msg> = read_frame(&mut recv).await?;
+        // Leaving while still waiting to be let in: nothing is half done, so
+        // the read can simply be dropped.
+        let msg: Option<Msg> = tokio::select! {
+            _ = inner.cancel.cancelled() => return Ok(Exit::Left),
+            msg = read_frame(&mut recv) => msg?,
+        };
         match msg {
             Some(Msg::Pending) => inner.emit(Event::Phase(Phase::Pending)),
             Some(Msg::Welcome { roster, .. }) => break roster,
@@ -930,11 +985,12 @@ async fn member_link(inner: &Arc<Inner>, conn: &Connection, joined: &mut bool) -
     inner.emit(Event::Roster(roster));
 
     let blobs = tokio::spawn(blob_accept_loop(inner.clone(), conn.clone(), None));
+    let mut inbox = whole_frames(recv);
     let exit = loop {
         tokio::select! {
-            msg = read_frame::<_, Msg>(&mut recv) => match msg {
-                Ok(Some(Msg::Roster { devices })) => inner.emit(Event::Roster(devices)),
-                Ok(Some(Msg::Clip { clip })) => {
+            msg = inbox.recv() => match msg {
+                Some(Ok(Some(Msg::Roster { devices }))) => inner.emit(Event::Roster(devices)),
+                Some(Ok(Some(Msg::Clip { clip }))) => {
                     if !clip.has_blob() && crate::blob::validate_clip(&clip).is_ok() {
                         inner.emit(Event::ClipReady(ReceivedClip {
                             clip,
@@ -943,10 +999,10 @@ async fn member_link(inner: &Arc<Inner>, conn: &Connection, joined: &mut bool) -
                         }));
                     }
                 }
-                Ok(Some(Msg::Bye)) => break Ok(Exit::HostEnded),
-                Ok(Some(_)) => {}
-                Ok(None) => break Err(anyhow!("host closed the link")),
-                Err(e) => break Err(e),
+                Some(Ok(Some(Msg::Bye))) => break Ok(Exit::HostEnded),
+                Some(Ok(Some(_))) => {}
+                Some(Ok(None)) | None => break Err(anyhow!("host closed the link")),
+                Some(Err(e)) => break Err(e),
             },
             out = rx.recv() => {
                 let Some(out) = out else { break Err(anyhow!("send queue closed")) };
@@ -1004,8 +1060,13 @@ async fn receive_blob(inner: Arc<Inner>, mut recv: RecvStream, from: Option<(Str
     }
     inner.emit(Event::ClipIncoming { clip: clip.clone() });
 
-    let mut meter = Meter::new(&inner, &clip.id, clip.blob_size(), false);
-    let result = match ensure_room(&inner.cfg.inbox_dir, clip.blob_size()).await {
+    let size = clip.blob_size();
+    let mut meter = Meter::new(&inner, &clip.id, size, false);
+    // Space that other running transfers will still fill counts as taken, so
+    // several at once cannot each be told there is room. One clip is at most
+    // `MAX_CLIP_BYTES`, so these sums cannot overflow.
+    let (_promised, others) = Promised::new(&inner.incoming, size);
+    let result = match ensure_room(&inner.cfg.inbox_dir, size.saturating_add(others)).await {
         Ok(()) => read_blob_body(&mut recv, &clip, &inner.cfg.inbox_dir, |n| meter.tick(n)).await,
         Err(e) => Err(e),
     };
@@ -1017,6 +1078,12 @@ async fn receive_blob(inner: Arc<Inner>, mut recv: RecvStream, from: Option<(Str
         Ok(received) => {
             prune_inbox(&inner.cfg.inbox_dir, INBOX_KEEP).await;
             inner.emit(Event::ClipReady(received));
+            // Every byte is here, but the sender's "that was all" may still be
+            // on its way. Wait for it: hanging up first would look to the
+            // sender like we stopped the transfer, and it would call a good
+            // send a failed one.
+            let mut end = [0u8; 1];
+            let _ = timeout(Duration::from_secs(5), recv.read(&mut end)).await;
             if inner.role == Role::Host {
                 let skip = from.as_ref().map(|(id, _)| id.as_str());
                 let targets = inner.targets(skip);

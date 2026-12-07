@@ -6,8 +6,9 @@
 //! - `CLIPHOP_AUTO=idle` does nothing at the start.
 //! - `CLIPHOP_AUTO_ALLOW=1` answers "Allow" to every join request.
 //! - `CLIPHOP_AUTO_DIR=<folder>`: making an empty file there named `allow`,
-//!   `popover` or `main` allows the waiting computers, opens the tray panel,
-//!   or shows the main window. The file is removed once acted on.
+//!   `popover`, `main` or `join` allows the waiting computers, opens the tray
+//!   panel, shows the main window, or shows it on the code entry screen. The
+//!   file is removed once acted on.
 //! - `CLIPHOP_AUTO_POS=<x>,<y>` puts the main window there, so two copies do
 //!   not sit on top of each other.
 //!
@@ -74,6 +75,9 @@ pub fn start(engine: Arc<Engine>, app: AppHandle) {
             }
             if ordered("main") {
                 windows::show_main(&app);
+            }
+            if ordered("join") {
+                windows::show_join(&app);
             }
 
             let devices: Vec<String> = ui

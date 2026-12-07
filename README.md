@@ -24,8 +24,10 @@
 - **Copy here, paste there.** Text, pictures, files and whole folders. You keep
   using the normal copy and paste keys.
 - **No account.** One computer shows a 12-digit code. You type it on the other.
-- **No server of ours.** Your computers talk to each other directly, and
-  everything they send is encrypted.
+- **No server of ours.** Nothing you copy is stored anywhere. Your computers
+  connect straight to each other when they can. When they cannot, the data
+  goes through public relays run by the [iroh](https://iroh.computer) project,
+  encrypted so the relays cannot read it.
 - **Any network.** The computers do not have to be on the same Wi-Fi. One at
   home and one at the office works.
 - **Mac, Windows and Linux**, in any mix.
@@ -55,6 +57,10 @@ first open:
 
 ## Use it
 
+ClipHop lives in the menu bar (Mac) or the tray (Windows, Linux). It has no
+Dock icon. Click its icon to start or join a session, see what was copied, or
+quit.
+
 1. Open ClipHop on the first computer and click **Start a Session**. It shows a
    12-digit code.
 2. Open ClipHop on the other computer, click **Join with a Code** and type the
@@ -65,8 +71,8 @@ first open:
 Good to know:
 
 - The session stays on for as long as the first computer keeps the app running.
-  Closing the window does not stop it. The app keeps running in the menu bar or
-  tray.
+  Closing the window does not stop it. To stop the app, click its icon and
+  choose **Quit ClipHop**.
 - More computers can join with the same code. Each one needs one **Allow**.
 - A file bigger than 100 MB waits for you to click **Send** first.
 - Turn off **Share My Clipboard** when you want to copy something only for
@@ -80,10 +86,13 @@ Good to know:
 - **You say who gets in.** Knowing the code is not enough. The first computer
   must click **Allow** for every new computer.
 - **Direct and encrypted.** The computers connect to each other with
-  [iroh](https://iroh.computer), encrypted from end to end. When a direct link
-  is not possible, the encrypted data goes through iroh's public relay servers.
-  They pass it along but cannot read it. They can see that two internet
-  addresses are talking to each other.
+  [iroh](https://iroh.computer), encrypted from end to end. Only your computers
+  hold the keys.
+- **What the public helpers see.** ClipHop runs no servers, but it does use two
+  free public services from the iroh project: one helps your computers find
+  each other, and one passes the encrypted data along when a direct link is not
+  possible. They can see the internet addresses of your computers. They cannot
+  see what you copy.
 - **Passwords are left out.** A copy that a password manager marks as private is
   not shared.
 - **Nothing is kept anywhere else.** There is no ClipHop server, no account and
@@ -97,10 +106,16 @@ Good to know:
   [open an issue](https://github.com/mjm918/cliphop/issues).
 - Linux has no frosted glass, so the window is solid there.
 - Linux trays do not report clicks, so the tray icon shows a small menu instead
-  of the panel.
+  of the panel. Some Linux desktops show no tray at all, so on Linux the window
+  also keeps its taskbar button.
+- Between two different networks it needs the internet, and iroh's public
+  services to be up. On one shared network the computers find each other
+  without them.
 - On Linux with Wayland, the app may only notice new copies while its window is
   in front.
 - Pictures are sent only when the copy holds no text.
+- A few characters in file names (like `?` and `*`) are swapped for `_`, so the
+  name works on every system.
 
 ## Build it yourself
 

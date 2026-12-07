@@ -122,7 +122,9 @@ export const api = {
   clearNotice: () => call<void>("clear_notice"),
   copyCode: () => call<void>("copy_code"),
   sendWaiting: (id: string) => call<void>("send_waiting", { id }),
-  showMain: () => call<void>("show_main"),
+  /** Opens the main window. With `join`, on the screen where the code is typed. */
+  showMain: (join = false) => call<void>("show_main", { join }),
+  quit: () => call<void>("quit_app"),
   popoverHeight: (height: number) => call<void>("popover_height", { height }),
 };
 
@@ -140,8 +142,16 @@ export function onHud(handler: (text: string) => void): () => void {
   return () => void stop.then((off) => off());
 }
 
+/** Calls `handler` when the tray panel asks for the code entry screen. */
+export function onOpenJoin(handler: () => void): () => void {
+  if (preview) return () => {};
+  const stop = listen("open-join", () => handler());
+  return () => void stop.then((off) => off());
+}
+
 /** The window buttons drawn by the page on Windows and Linux. */
 export const windowControls = {
   close: () => (inApp ? getCurrentWindow().close() : Promise.resolve()),
   minimize: () => (inApp ? getCurrentWindow().minimize() : Promise.resolve()),
+  hide: () => (inApp ? getCurrentWindow().hide() : Promise.resolve()),
 };
