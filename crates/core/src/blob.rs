@@ -14,12 +14,17 @@ use tokio::{
 };
 
 use crate::proto::{
-    ClipMsg, FileEntry, FilesMeta, MAX_ENTRIES, read_frame, safe_rel_path, write_frame,
+    ClipMsg, FileEntry, FilesMeta, ImageMeta, MAX_ENTRIES, bad_name_char, image_size_ok,
+    read_frame, safe_name, safe_rel_path, write_frame,
 };
 
 const CHUNK: usize = 256 * 1024;
 /// Largest clipboard image we accept (as PNG bytes).
 const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+/// Disk space that is always left free when something comes in.
+const DISK_RESERVE: u64 = 512 * 1024 * 1024;
+/// Longest name we send, in bytes. A little under the limit, to leave room.
+const SEND_NAME_BYTES: usize = 240;
 
 /// Where the bytes of a blob clip live on this computer.
 #[derive(Debug, Clone, Default)]
@@ -133,23 +138,44 @@ pub fn plan_files(paths: &[PathBuf]) -> Result<(FilesMeta, Vec<PathBuf>)> {
     ))
 }
 
-/// Makes a file or folder name safe to recreate on any system.
+/// Makes a file or folder name safe to recreate on any system. What comes
+/// out always passes [`safe_name`], which is what the other side checks.
 fn clean_part(name: &str) -> String {
-    let cleaned: String = name
+    let swapped: String = name
         .chars()
-        .map(|c| {
-            if c == '/' || c == '\\' || c == ':' || c == '\0' || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
+        .map(|c| if bad_name_char(c) { '_' } else { c })
         .collect();
-    let mut cleaned: String = cleaned.chars().take(200).collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        cleaned = "_".into();
+    let mut cleaned = shorten(&swapped, SEND_NAME_BYTES);
+    // Windows drops a dot or space at the end, so it must not be there.
+    if cleaned.ends_with('.') || cleaned.ends_with(' ') {
+        cleaned.pop();
+        cleaned.push('_');
+    }
+    if cleaned.is_empty() {
+        cleaned.push('_');
+    }
+    // What is left can only be a name Windows keeps for itself, like `CON`.
+    if !safe_name(&cleaned) {
+        cleaned.insert(0, '_');
     }
     cleaned
+}
+
+/// Cuts a name down to `max` bytes without splitting a letter, and keeps a
+/// short ending like `.jpg` so the file still opens.
+fn shorten(name: &str, max: usize) -> String {
+    if name.len() <= max {
+        return name.to_string();
+    }
+    let ending = match name.rfind('.') {
+        Some(dot) if dot > 0 && name.len() - dot <= 16 => &name[dot..],
+        _ => "",
+    };
+    let mut cut = max - ending.len();
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{ending}", &name[..cut])
 }
 
 /// Keeps top-level names different when two copied things share a name.
@@ -178,6 +204,9 @@ pub fn validate_clip(clip: &ClipMsg) -> Result<()> {
     if let Some(image) = &clip.image {
         if image.size == 0 || image.size > MAX_IMAGE_BYTES {
             bail!("bad image size");
+        }
+        if !image_size_ok(image.width, image.height) {
+            bail!("The picture is too large.");
         }
     }
     if let Some(files) = &clip.files {
@@ -290,8 +319,27 @@ where
     Ok(clip)
 }
 
+/// Refuses a clip when saving it would leave the disk nearly full.
+pub async fn ensure_room(inbox: &Path, bytes: u64) -> Result<()> {
+    fs::create_dir_all(inbox).await?;
+    let dir = inbox.to_path_buf();
+    let free = tokio::task::spawn_blocking(move || fs4::available_space(&dir)).await;
+    // If the system cannot tell us, go on: a full disk still stops the
+    // transfer later, it just does so less politely.
+    let Ok(Ok(free)) = free else {
+        return Ok(());
+    };
+    if bytes.saturating_add(DISK_RESERVE) > free {
+        bail!("Not enough free space on this computer.");
+    }
+    Ok(())
+}
+
 /// Reads the bytes of a blob clip and saves them under `inbox/<clip id>/`.
 /// `progress` is called with the running total of bytes received.
+///
+/// A clip id that is already in the inbox is refused: nothing that arrives
+/// may replace something that arrived before.
 pub async fn read_blob_body<R>(
     r: &mut R,
     clip: &ClipMsg,
@@ -301,11 +349,12 @@ pub async fn read_blob_body<R>(
 where
     R: AsyncRead + Unpin,
 {
+    fs::create_dir_all(inbox).await?;
     let dir = clip_dir(inbox, &clip.id);
-    if fs::try_exists(&dir).await.unwrap_or(false) {
-        fs::remove_dir_all(&dir).await.ok();
-    }
-    fs::create_dir_all(&dir).await?;
+    // `create_dir` fails when the folder is already there, in one step.
+    fs::create_dir(&dir)
+        .await
+        .context("a clip with this id is already here")?;
 
     let result = read_into(r, clip, &dir, &mut progress).await;
     if result.is_err() {
@@ -330,6 +379,7 @@ where
     if let Some(image) = &clip.image {
         let path = dir.join("image.png");
         read_file_exact(r, &path, image.size, &mut done, progress).await?;
+        check_png(&path, image).await?;
         image_path = Some(path);
     }
     if let Some(files) = &clip.files {
@@ -340,6 +390,9 @@ where
             let mut path = base.clone();
             for part in parts {
                 path.push(part);
+            }
+            if !path.starts_with(&base) {
+                bail!("unsafe file path");
             }
             if entry.dir {
                 fs::create_dir_all(&path).await?;
@@ -387,6 +440,30 @@ where
         progress(*done);
     }
     file.flush().await?;
+    Ok(())
+}
+
+/// Checks that a received picture really is a PNG of the size the sender
+/// said. The size is read from the first bytes of the file, so a file that
+/// claims to be enormous is turned away before anything tries to open it.
+async fn check_png(path: &Path, meta: &ImageMeta) -> Result<()> {
+    const START: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+    let mut head = [0u8; 24];
+    let mut file = fs::File::open(path).await?;
+    file.read_exact(&mut head)
+        .await
+        .context("the picture is not a PNG")?;
+    if head[..8] != START || &head[12..16] != b"IHDR" {
+        bail!("the picture is not a PNG");
+    }
+    let width = u32::from_be_bytes([head[16], head[17], head[18], head[19]]);
+    let height = u32::from_be_bytes([head[20], head[21], head[22], head[23]]);
+    if !image_size_ok(width, height) {
+        bail!("The picture is too large.");
+    }
+    if width != meta.width || height != meta.height {
+        bail!("the picture is not the size the sender said");
+    }
     Ok(())
 }
 
@@ -443,7 +520,18 @@ pub async fn prune_inbox(inbox: &Path, keep: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::ImageMeta;
+    use crate::proto::MAX_NAME_BYTES;
+
+    /// The first bytes of a PNG of this size, filled up to `len` bytes.
+    fn fake_png(width: u32, height: u32, len: usize) -> Vec<u8> {
+        let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        png.extend(13u32.to_be_bytes());
+        png.extend(b"IHDR");
+        png.extend(width.to_be_bytes());
+        png.extend(height.to_be_bytes());
+        png.resize(len, 9);
+        png
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -499,7 +587,7 @@ mod tests {
     async fn blob_round_trip_with_image_and_files() {
         let src_root = temp_dir("src");
         let inbox = temp_dir("inbox");
-        std::fs::write(src_root.join("pic.png"), vec![9u8; 1000]).unwrap();
+        std::fs::write(src_root.join("pic.png"), fake_png(10, 10, 1000)).unwrap();
         std::fs::write(src_root.join("a.txt"), b"hello").unwrap();
         std::fs::create_dir_all(src_root.join("Folder/empty")).unwrap();
         std::fs::write(src_root.join("Folder/big.bin"), vec![7u8; 700_000]).unwrap();
@@ -595,5 +683,125 @@ mod tests {
             ..with("a.txt", "a.txt")
         };
         assert!(validate_clip(&bad_id).is_err());
+
+        // Names that Windows would turn into something else.
+        assert!(validate_clip(&with("CON", "CON")).is_err());
+        assert!(validate_clip(&with("a.txt.", "a.txt.")).is_err());
+        assert!(validate_clip(&with("what?.txt", "what?.txt")).is_err());
+
+        let picture = |width, height| ClipMsg {
+            image: Some(ImageMeta {
+                size: 100,
+                width,
+                height,
+            }),
+            ..base.clone()
+        };
+        assert!(validate_clip(&picture(1920, 1080)).is_ok());
+        assert!(validate_clip(&picture(0, 1080)).is_err());
+        assert!(validate_clip(&picture(100_000, 100_000)).is_err());
+    }
+
+    #[test]
+    fn cleaned_names_always_pass_the_check() {
+        let long_ascii = format!("{}.jpeg", "a".repeat(400));
+        let long_wide = format!("{}.png", "写".repeat(200));
+        for name in [
+            "a.txt",
+            "",
+            ".",
+            "..",
+            "...",
+            "a.",
+            "a ",
+            "CON",
+            "nul.txt",
+            "COM1",
+            "what?.txt",
+            "a/b\\c:d",
+            "say \"hi\"",
+            "a\tb\0c",
+            " ",
+            "<>|*",
+            &long_ascii,
+            &long_wide,
+        ] {
+            let cleaned = clean_part(name);
+            assert!(safe_name(&cleaned), "{name:?} became {cleaned:?}");
+            assert!(cleaned.len() <= MAX_NAME_BYTES);
+        }
+        assert_eq!(clean_part("a.txt"), "a.txt");
+        assert_eq!(clean_part("what?.txt"), "what_.txt");
+        assert_eq!(clean_part("CON"), "_CON");
+        assert!(clean_part(&long_ascii).ends_with(".jpeg"));
+        assert!(clean_part(&long_wide).ends_with(".png"));
+    }
+
+    async fn receive(clip: &ClipMsg, bytes: Vec<u8>, inbox: &Path) -> Result<ReceivedClip> {
+        let mut stream = std::io::Cursor::new(bytes);
+        read_blob_body(&mut stream, clip, inbox, |_| {}).await
+    }
+
+    #[tokio::test]
+    async fn a_second_clip_cannot_replace_the_first() {
+        let inbox = temp_dir("twice");
+        let clip = |text: &[u8]| ClipMsg {
+            id: "abc123".into(),
+            files: Some(FilesMeta {
+                entries: vec![FileEntry {
+                    path: "a.txt".into(),
+                    size: text.len() as u64,
+                    dir: false,
+                }],
+                total: text.len() as u64,
+                top: vec!["a.txt".into()],
+            }),
+            ..Default::default()
+        };
+        let first = receive(&clip(b"first"), b"first".to_vec(), &inbox)
+            .await
+            .unwrap();
+        assert!(
+            receive(&clip(b"second!"), b"second!".to_vec(), &inbox)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&first.file_paths[0]).unwrap(), b"first");
+        std::fs::remove_dir_all(inbox).ok();
+    }
+
+    #[tokio::test]
+    async fn a_picture_that_lies_about_its_size_is_refused() {
+        let inbox = temp_dir("liar");
+        let clip = |id: &str, width, height| ClipMsg {
+            id: id.into(),
+            image: Some(ImageMeta {
+                size: 64,
+                width,
+                height,
+            }),
+            ..Default::default()
+        };
+        // Says 10 x 10, but the file itself says 60000 x 60000.
+        let lie = receive(&clip("a1", 10, 10), fake_png(60_000, 60_000, 64), &inbox).await;
+        assert!(lie.is_err());
+        // Not a PNG at all.
+        let junk = receive(&clip("a2", 10, 10), vec![7u8; 64], &inbox).await;
+        assert!(junk.is_err());
+        // Nothing is left behind from a refused picture.
+        assert!(!clip_dir(&inbox, "a1").exists());
+        assert!(!clip_dir(&inbox, "a2").exists());
+        // An honest one is fine.
+        let good = receive(&clip("a3", 10, 10), fake_png(10, 10, 64), &inbox).await;
+        assert!(good.unwrap().image_path.unwrap().is_file());
+        std::fs::remove_dir_all(inbox).ok();
+    }
+
+    #[tokio::test]
+    async fn there_is_room_for_small_things_but_not_for_everything() {
+        let inbox = temp_dir("room");
+        assert!(ensure_room(&inbox, 1).await.is_ok());
+        assert!(ensure_room(&inbox, u64::MAX).await.is_err());
+        std::fs::remove_dir_all(inbox).ok();
     }
 }

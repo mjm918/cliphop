@@ -17,20 +17,20 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::{
     Endpoint, EndpointId, SecretKey,
-    endpoint::{Connection, Incoming, RecvStream, presets},
+    endpoint::{Connection, ConnectionError, Incoming, RecvStream, presets},
 };
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use serde::Serialize;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     blob::{
-        BlobSource, ReceivedClip, plan_files, prune_inbox, read_blob_body, read_blob_header,
-        send_blob, source_from_inbox,
+        BlobSource, ReceivedClip, ensure_room, plan_files, prune_inbox, read_blob_body,
+        read_blob_header, send_blob, source_from_inbox,
     },
     code::{SessionCode, check_proof, derive_keys, join_proof},
     proto::{
@@ -53,6 +53,24 @@ const FIRST_JOIN_WINDOW: Duration = Duration::from_secs(45);
 const ONLINE_WAIT: Duration = Duration::from_secs(8);
 /// How many received image and file clips stay on disk.
 const INBOX_KEEP: usize = 10;
+/// How many pictures or file clips one computer may send us at the same time.
+const INCOMING_AT_ONCE: usize = 4;
+
+// Why a link was closed. The number travels inside the close itself, so the
+// other side still learns the reason when the last message before it was lost
+// (a close can overtake a message that was sent just before it).
+/// No special reason.
+const CLOSE_PLAIN: u32 = 0;
+/// A member chose to leave the session.
+const CLOSE_LEFT: u32 = 10;
+/// The host ended the session.
+const CLOSE_ENDED: u32 = 11;
+/// The person at the host said no, or did not answer.
+const CLOSE_DENIED: u32 = 12;
+/// The code was wrong.
+const CLOSE_BAD_CODE: u32 = 13;
+/// The session has no room left.
+const CLOSE_FULL: u32 = 14;
 
 /// Settings for this computer.
 #[derive(Debug, Clone)]
@@ -402,16 +420,25 @@ impl Session {
             st.ended = true;
         }
         if inner.role == Role::Host {
-            for link in inner.targets(None) {
+            let links = inner.targets(None);
+            for link in &links {
                 let _ = link.tx.send(Msg::Bye);
             }
             // Give the goodbyes a moment to leave.
             sleep(Duration::from_millis(300)).await;
+            // A goodbye can still get lost, so the close says it again.
+            for link in &links {
+                link.conn.close(CLOSE_ENDED.into(), b"ended");
+            }
         }
         inner.cancel.cancel();
         if inner.role == Role::Member {
             // The member loop says goodbye on its way out.
             sleep(Duration::from_millis(300)).await;
+            let link = inner.lock().link.clone();
+            if let Some(link) = link {
+                link.conn.close(CLOSE_LEFT.into(), b"left");
+            }
         }
         inner.endpoint.close().await;
         inner.emit(Event::Phase(Phase::Ended {
@@ -668,23 +695,29 @@ async fn serve_member(inner: Arc<Inner>, incoming: Incoming) -> Result<()> {
         Some((id.clone(), name.clone())),
     ));
 
-    let left = loop {
+    // `Some(true)`: the member said goodbye. `Some(false)`: we are stopping.
+    // `None`: the link broke; the reason for the close tells which it was.
+    let said = loop {
         tokio::select! {
             msg = read_frame::<_, Msg>(&mut recv) => match msg {
                 Ok(Some(Msg::Clip { clip })) => host_on_text_clip(&inner, &id, &name, clip),
-                Ok(Some(Msg::Bye)) => break true,
+                Ok(Some(Msg::Bye)) => break Some(true),
                 Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break false,
+                Ok(None) | Err(_) => break None,
             },
             out = rx.recv() => {
-                let Some(out) = out else { break false };
+                let Some(out) = out else { break Some(false) };
                 if write_frame(&mut send, &out).await.is_err() {
-                    break false;
+                    break None;
                 }
             }
-            _ = conn.closed() => break false,
-            _ = inner.cancel.cancelled() => break false,
+            _ = conn.closed() => break None,
+            _ = inner.cancel.cancelled() => break Some(false),
         }
+    };
+    let left = match said {
+        Some(left) => left,
+        None => close_code(&conn).await == Some(CLOSE_LEFT),
     };
     blobs.abort();
 
@@ -705,7 +738,11 @@ async fn serve_member(inner: Arc<Inner>, incoming: Incoming) -> Result<()> {
             }
         }
     }
-    conn.close(0u32.into(), b"bye");
+    if inner.cancel.is_cancelled() {
+        conn.close(CLOSE_ENDED.into(), b"ended");
+    } else {
+        conn.close(CLOSE_PLAIN.into(), b"bye");
+    }
     inner.broadcast_roster();
     Ok(())
 }
@@ -715,7 +752,23 @@ async fn reject(send: &mut iroh::endpoint::SendStream, conn: &Connection, reason
     let _ = send.finish();
     // Let the answer arrive before the connection goes away.
     let _ = timeout(Duration::from_secs(2), send.stopped()).await;
-    conn.close(0u32.into(), b"rejected");
+    let code = match reason {
+        RejectReason::Denied => CLOSE_DENIED,
+        RejectReason::BadCode => CLOSE_BAD_CODE,
+        RejectReason::Full => CLOSE_FULL,
+    };
+    conn.close(code.into(), b"rejected");
+}
+
+/// The reason number the other side gave when it closed the link. `None` when
+/// the link is still up after a short wait, or went down some other way.
+async fn close_code(conn: &Connection) -> Option<u32> {
+    match timeout(Duration::from_secs(1), conn.closed()).await {
+        Ok(ConnectionError::ApplicationClosed(close)) => {
+            u32::try_from(close.error_code.into_inner()).ok()
+        }
+        _ => None,
+    }
 }
 
 /// Host: a member copied some text. Use it here and pass it on.
@@ -729,6 +782,8 @@ fn host_on_text_clip(inner: &Arc<Inner>, from_id: &str, from_name: &str, mut cli
     // The host knows who sent it; do not trust what the message claims.
     clip.origin = from_id.to_string();
     clip.origin_name = from_name.to_string();
+    // A fresh id from the host, so no member can reuse another clip's id.
+    clip.id = new_clip_id();
 
     for link in inner.targets(Some(from_id)) {
         let _ = link.tx.send(Msg::Clip { clip: clip.clone() });
@@ -809,6 +864,32 @@ async fn member_once(inner: &Arc<Inner>, joined: &mut bool) -> Result<Exit> {
     let conn = timeout(DIAL_TIMEOUT, inner.endpoint.connect(inner.host_id, ALPN))
         .await
         .map_err(|_| anyhow!("dial timed out"))??;
+    let mut exit = member_link(inner, &conn, joined).await;
+
+    // The link broke before we were told why. If the host closed it on
+    // purpose, the close itself carries the reason.
+    if exit.is_err() {
+        let told = match close_code(&conn).await {
+            Some(CLOSE_ENDED) => Some(Exit::HostEnded),
+            Some(CLOSE_DENIED) => Some(Exit::Rejected(RejectReason::Denied)),
+            Some(CLOSE_BAD_CODE) => Some(Exit::Rejected(RejectReason::BadCode)),
+            Some(CLOSE_FULL) => Some(Exit::Rejected(RejectReason::Full)),
+            _ => None,
+        };
+        if let Some(told) = told {
+            exit = Ok(told);
+        }
+    }
+    if matches!(exit, Ok(Exit::Left)) {
+        conn.close(CLOSE_LEFT.into(), b"left");
+    } else {
+        conn.close(CLOSE_PLAIN.into(), b"bye");
+    }
+    exit
+}
+
+/// The life of one link to the host, from hello to the end.
+async fn member_link(inner: &Arc<Inner>, conn: &Connection, joined: &mut bool) -> Result<Exit> {
     let (mut send, mut recv) = conn.open_bi().await?;
 
     let proof = join_proof(
@@ -882,7 +963,6 @@ async fn member_once(inner: &Arc<Inner>, joined: &mut bool) -> Result<Exit> {
         }
     };
     blobs.abort();
-    conn.close(0u32.into(), b"bye");
     exit
 }
 
@@ -891,8 +971,22 @@ async fn member_once(inner: &Arc<Inner>, joined: &mut bool) -> Result<Exit> {
 /// Takes in every image or file clip the other side sends on this connection.
 /// `from` is set on the host: the member this connection belongs to.
 async fn blob_accept_loop(inner: Arc<Inner>, conn: Connection, from: Option<(String, String)>) {
-    while let Ok(recv) = conn.accept_uni().await {
-        tokio::spawn(receive_blob(inner.clone(), recv, from.clone()));
+    // Only a few at a time: the next one is not even looked at until one of
+    // the running ones is done.
+    let slots = Arc::new(Semaphore::new(INCOMING_AT_ONCE));
+    loop {
+        let Ok(slot) = slots.clone().acquire_owned().await else {
+            return;
+        };
+        let Ok(recv) = conn.accept_uni().await else {
+            return;
+        };
+        let inner = inner.clone();
+        let from = from.clone();
+        tokio::spawn(async move {
+            receive_blob(inner, recv, from).await;
+            drop(slot);
+        });
     }
 }
 
@@ -905,11 +999,20 @@ async fn receive_blob(inner: Arc<Inner>, mut recv: RecvStream, from: Option<(Str
         // The host knows who sent it; do not trust what the message claims.
         clip.origin = id.clone();
         clip.origin_name = name.clone();
+        // A fresh id from the host, so no member can reuse another clip's id.
+        clip.id = new_clip_id();
     }
     inner.emit(Event::ClipIncoming { clip: clip.clone() });
 
     let mut meter = Meter::new(&inner, &clip.id, clip.blob_size(), false);
-    let result = read_blob_body(&mut recv, &clip, &inner.cfg.inbox_dir, |n| meter.tick(n)).await;
+    let result = match ensure_room(&inner.cfg.inbox_dir, clip.blob_size()).await {
+        Ok(()) => read_blob_body(&mut recv, &clip, &inner.cfg.inbox_dir, |n| meter.tick(n)).await,
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        // Tell the sender to stop; there is no use in sending the rest.
+        let _ = recv.stop(0u32.into());
+    }
     match result {
         Ok(received) => {
             prune_inbox(&inner.cfg.inbox_dir, INBOX_KEEP).await;

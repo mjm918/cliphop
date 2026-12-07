@@ -20,6 +20,17 @@ fn temp_root(tag: &str) -> PathBuf {
     dir
 }
 
+/// The first bytes of a PNG of this size, filled up to `len` bytes.
+fn fake_png(width: u32, height: u32, len: usize) -> Vec<u8> {
+    let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+    png.extend(13u32.to_be_bytes());
+    png.extend(b"IHDR");
+    png.extend(width.to_be_bytes());
+    png.extend(height.to_be_bytes());
+    png.resize(len, 8);
+    png
+}
+
 fn config(root: &PathBuf, name: &str) -> Config {
     Config {
         device_name: name.to_string(),
@@ -165,20 +176,23 @@ async fn host_and_two_members_share_clips() {
 
     // An image copied on a member goes through the host to the other member.
     let png = src.join("shot.png");
-    std::fs::write(&png, vec![8u8; 200_000]).unwrap();
-    bob.publish(LocalClip {
-        text: Some("a caption".into()),
-        image: Some(LocalImage {
-            png_path: png,
-            width: 640,
-            height: 480,
-        }),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
+    std::fs::write(&png, fake_png(640, 480, 200_000)).unwrap();
+    let from_bob = bob
+        .publish(LocalClip {
+            text: Some("a caption".into()),
+            image: Some(LocalImage {
+                png_path: png,
+                width: 640,
+                height: 480,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     let got = wait_ready(&mut host_rx, "image on host").await;
     assert_eq!(got.clip.origin, bob_id);
+    // The host gives what a member sends a new id of its own.
+    assert_ne!(got.clip.id, from_bob.clip.id);
     assert_eq!(got.clip.text.as_deref(), Some("a caption"));
     assert_eq!(
         std::fs::read(got.image_path.unwrap()).unwrap().len(),

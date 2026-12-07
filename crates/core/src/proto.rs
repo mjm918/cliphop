@@ -20,6 +20,81 @@ pub const MAX_INLINE_TEXT: usize = 4 * 1024 * 1024;
 /// Most files or folders allowed in one clip.
 pub const MAX_ENTRIES: usize = 50_000;
 
+/// Longest single file or folder name, in bytes. Every system we run on can
+/// store a name this long.
+pub const MAX_NAME_BYTES: usize = 255;
+
+/// Largest picture we take, counted as the memory it needs once it is opened
+/// (4 bytes for every dot). A tiny file can claim to be a huge picture, so
+/// this is checked before anything opens it.
+pub const MAX_IMAGE_MEMORY: u64 = 256 * 1024 * 1024;
+
+/// True when a picture this big can be opened safely.
+pub fn image_size_ok(width: u32, height: u32) -> bool {
+    // Worked out in a number type too big to overflow, whatever the sizes.
+    let memory = u128::from(width) * u128::from(height) * 4;
+    width > 0 && height > 0 && memory <= u128::from(MAX_IMAGE_MEMORY)
+}
+
+/// Names Windows keeps for itself, with or without an ending like `.txt`.
+const RESERVED_NAMES: [&str; 30] = [
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "CONIN$",
+    "CONOUT$",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{b9}",
+    "COM\u{b2}",
+    "COM\u{b3}",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{b9}",
+    "LPT\u{b2}",
+    "LPT\u{b3}",
+];
+
+/// True for a character that may not be in a file name on some system.
+pub fn bad_name_char(c: char) -> bool {
+    c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+}
+
+/// True when one file or folder name can be made as it is on Mac, Windows
+/// and Linux alike. The same rule is used on every system, so a name that is
+/// fine here cannot turn into something else on another computer.
+pub fn safe_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.len() > MAX_NAME_BYTES {
+        return false;
+    }
+    // Windows quietly drops a dot or space at the end of a name.
+    if name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    if name.chars().any(bad_name_char) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    !RESERVED_NAMES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+}
+
 /// One computer in the session.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -179,17 +254,8 @@ pub fn safe_rel_path(path: &str) -> Option<Vec<&str>> {
     if parts.len() > 64 {
         return None;
     }
-    for part in &parts {
-        let bad = part.is_empty()
-            || *part == "."
-            || *part == ".."
-            || part.len() > 255
-            || part
-                .chars()
-                .any(|c| c == '\\' || c == ':' || c == '\0' || c.is_control());
-        if bad {
-            return None;
-        }
+    if parts.iter().any(|part| !safe_name(part)) {
+        return None;
     }
     Some(parts)
 }
@@ -239,5 +305,53 @@ mod tests {
         assert!(safe_rel_path("C:\\x").is_none());
         assert!(safe_rel_path("a\\b").is_none());
         assert!(safe_rel_path("a/./b").is_none());
+    }
+
+    #[test]
+    fn names_that_change_on_windows_are_refused() {
+        for name in [
+            "CON",
+            "con",
+            "nul.txt",
+            "NUL .txt",
+            "COM1",
+            "lpt9.log",
+            "CONIN$",
+            "a.",
+            "a ",
+            "...",
+            "what?.txt",
+            "a*b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "say \"hi\"",
+            "a\tb",
+        ] {
+            assert!(!safe_name(name), "{name:?} should be refused");
+            assert!(safe_rel_path(&format!("Folder/{name}")).is_none());
+        }
+        for name in [
+            "console.txt",
+            "COM10",
+            "nullable",
+            ".gitignore",
+            "a.b.c",
+            "Résumé (final).pdf",
+            "写真.png",
+        ] {
+            assert!(safe_name(name), "{name:?} should be fine");
+        }
+        assert!(!safe_name(&"a".repeat(MAX_NAME_BYTES + 1)));
+    }
+
+    #[test]
+    fn huge_pictures_are_refused() {
+        assert!(image_size_ok(3840, 2160));
+        assert!(image_size_ok(7680, 4320));
+        assert!(!image_size_ok(0, 100));
+        assert!(!image_size_ok(100, 0));
+        assert!(!image_size_ok(60_000, 60_000));
+        assert!(!image_size_ok(u32::MAX, u32::MAX));
     }
 }
