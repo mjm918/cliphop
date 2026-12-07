@@ -1,6 +1,6 @@
 [package]
 name = "cliphop"
-version = "0.1.0"
+version = "0.1.1"
 description = "Copy on one computer. Paste on another."
 license = "MIT"
 authors = ["ClipHop"]

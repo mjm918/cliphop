@@ -258,8 +258,14 @@ fn toggle_panel(app: &AppHandle, tray: Rect) {
     show_main(app);
 }
 
-/// A box on the screen in pixels (x, y, width, height). `None` for a box
-/// with no size: the tray icon gives one of those before it has its place.
+/// A box on the screen in pixels (x, y, width, height). `None` while the
+/// tray icon has no place yet.
+///
+/// A new tray icon first has no size. On the Mac it then gets its size while
+/// still sitting at the bottom left corner of the screen, and only after
+/// that moves into the menu bar. Nothing in a menu bar is ever at the very
+/// left edge (the Apple menu is there), so that is how the middle step is
+/// told apart.
 fn in_pixels(app: &AppHandle, rect: Rect) -> Option<(f64, f64, f64, f64)> {
     let scale = app
         .get_webview_window(MAIN)
@@ -267,12 +273,9 @@ fn in_pixels(app: &AppHandle, rect: Rect) -> Option<(f64, f64, f64, f64)> {
         .unwrap_or(1.0);
     let position = rect.position.to_physical::<f64>(scale);
     let size = rect.size.to_physical::<f64>(scale);
-    (size.width > 0.0 && size.height > 0.0).then_some((
-        position.x,
-        position.y,
-        size.width,
-        size.height,
-    ))
+    let sized = size.width > 0.0 && size.height > 0.0;
+    let placed = cfg!(not(target_os = "macos")) || position.x != 0.0;
+    (sized && placed).then_some((position.x, position.y, size.width, size.height))
 }
 
 /// Where the tray icon is now, if it knows.
@@ -321,11 +324,13 @@ fn place_panel(app: &AppHandle, window: &WebviewWindow) {
 
     // Only which half of the screen the icon is in is taken from its height
     // on the screen. The exact number is not always right, and the edge of
-    // the free part of the screen is.
+    // the free part of the screen is. On the Mac not even that is asked: the
+    // menu bar is always at the top.
     let (wanted_x, at_top) = match anchor {
         Some((x, y, w, h)) => {
             let screen_middle = monitor.position().y as f64 + monitor.size().height as f64 / 2.0;
-            (x + w / 2.0 - width / 2.0, y + h / 2.0 < screen_middle)
+            let at_top = cfg!(target_os = "macos") || y + h / 2.0 < screen_middle;
+            (x + w / 2.0 - width / 2.0, at_top)
         }
         // The tray icon did not say where it is: use the corner where the
         // tray lives on this system.
