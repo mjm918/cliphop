@@ -283,11 +283,15 @@ impl Engine {
         if !in_session {
             return;
         }
+        tracing::debug!("the clipboard changed");
 
         let outbox = self.outbox();
         let snapshot = match tokio::task::spawn_blocking(move || clipboard::read(&outbox)).await {
             Ok(Ok(Some(snapshot))) => snapshot,
-            Ok(Ok(None)) => return,
+            Ok(Ok(None)) => {
+                tracing::debug!("nothing in this copy to share");
+                return;
+            }
             Ok(Err(e)) => {
                 tracing::warn!("could not read the clipboard: {e:#}");
                 return;

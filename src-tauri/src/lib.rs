@@ -103,7 +103,11 @@ pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn,cliphop_lib=info,cliphop_core=info".into()),
+                // The local-network lookup complains several times a second
+                // on networks that do not allow it. That is harmless noise.
+                .unwrap_or_else(|_| {
+                    "warn,swarm_discovery=error,cliphop_lib=info,cliphop_core=info".into()
+                }),
         )
         .with_writer(std::io::stderr)
         .init();

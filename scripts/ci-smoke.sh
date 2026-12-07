@@ -24,6 +24,9 @@ member_log="$work/member.log"
 host_pid=""
 member_pid=""
 
+# Say more than usual about the clipboard, so a failure here explains itself.
+export RUST_LOG="warn,swarm_discovery=error,cliphop_lib=debug,cliphop_core=info"
+
 stop_all() {
   [ -n "$member_pid" ] && kill "$member_pid" 2>/dev/null
   [ -n "$host_pid" ] && kill "$host_pid" 2>/dev/null

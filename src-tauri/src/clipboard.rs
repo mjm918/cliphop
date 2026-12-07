@@ -11,9 +11,10 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use clipboard_rs::{
-    Clipboard, ClipboardContent, ClipboardContext, ClipboardHandler, ClipboardWatcher,
-    ClipboardWatcherContext, ContentFormat, RustImageData, common::RustImage,
+    Clipboard, ClipboardContent, ClipboardContext, ContentFormat, RustImageData, common::RustImage,
 };
+#[cfg(not(target_os = "macos"))]
+use clipboard_rs::{ClipboardHandler, ClipboardWatcher, ClipboardWatcherContext};
 use cliphop_core::{LocalClip, LocalImage, ReceivedClip};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -46,8 +47,10 @@ fn with_clipboard<T>(run: impl FnOnce(&ClipboardContext) -> Result<T>) -> Result
     run(&ctx)
 }
 
+#[cfg(not(target_os = "macos"))]
 struct Notifier(UnboundedSender<()>);
 
+#[cfg(not(target_os = "macos"))]
 impl ClipboardHandler for Notifier {
     fn on_clipboard_change(&mut self) {
         let _ = self.0.send(());
@@ -58,21 +61,45 @@ impl ClipboardHandler for Notifier {
 pub fn start_watcher(tx: UnboundedSender<()>) {
     std::thread::Builder::new()
         .name("clipboard-watcher".into())
-        .spawn(move || {
-            #[cfg(target_os = "macos")]
-            let watcher =
-                ClipboardWatcherContext::new_with_interval(std::time::Duration::from_millis(250));
-            #[cfg(not(target_os = "macos"))]
-            let watcher = ClipboardWatcherContext::new();
-            match watcher {
-                Ok(mut watcher) => {
-                    watcher.add_handler(Notifier(tx));
-                    watcher.start_watch();
-                }
-                Err(e) => tracing::error!("cannot watch the clipboard: {e}"),
-            }
-        })
+        .spawn(move || watch(tx))
         .ok();
+}
+
+/// Mac: the system keeps a counter that goes up with every copy, and there
+/// is no way to be told about it, so we look at the counter a few times a
+/// second.
+///
+/// The clipboard library has a watcher like this too, but it skips the very
+/// first copy on a Mac where nothing was copied since login (the counter
+/// starts at zero there, and it reads zero as "not started yet").
+#[cfg(target_os = "macos")]
+fn watch(tx: UnboundedSender<()>) {
+    use objc2_app_kit::NSPasteboard;
+
+    let pasteboard = NSPasteboard::generalPasteboard();
+    let mut last = pasteboard.changeCount();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let now = pasteboard.changeCount();
+        if now != last {
+            last = now;
+            if tx.send(()).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Windows and Linux tell us when the clipboard changes.
+#[cfg(not(target_os = "macos"))]
+fn watch(tx: UnboundedSender<()>) {
+    match ClipboardWatcherContext::new() {
+        Ok(mut watcher) => {
+            watcher.add_handler(Notifier(tx));
+            watcher.start_watch();
+        }
+        Err(e) => tracing::error!("cannot watch the clipboard: {e}"),
+    }
 }
 
 /// Reads the clipboard. Returns `None` when there is nothing to share, or
@@ -83,6 +110,8 @@ pub fn read(outbox: &Path) -> Result<Option<Snapshot>> {
 
 fn read_from(ctx: &ClipboardContext, outbox: &Path) -> Result<Option<Snapshot>> {
     let formats = ctx.available_formats().unwrap_or_default();
+    // Only the names of the kinds of thing on the clipboard, never the content.
+    tracing::debug!(?formats, "reading the clipboard");
     if formats.iter().any(|f| is_private_format(f)) {
         return Ok(None);
     }
