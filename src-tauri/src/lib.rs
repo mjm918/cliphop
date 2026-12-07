@@ -1,4 +1,4 @@
-//! ClipHop desktop app: the windows, the tray, and the commands the pages call.
+//! ClipHop desktop app: the screen, the tray, and the commands the pages call.
 
 mod clipboard;
 #[cfg(debug_assertions)]
@@ -77,26 +77,15 @@ async fn send_waiting(engine: Shared<'_>, id: String) -> Result<(), String> {
     engine.send_waiting(&id).await.map_err(message)
 }
 
-/// Brings up the main window. With `join`, it opens on the screen where the
-/// code is typed.
+/// Puts the app's screen away. The session keeps going.
 #[tauri::command]
-fn show_main(app: AppHandle, join: Option<bool>) {
-    windows::hide_popover(&app);
-    if join == Some(true) {
-        windows::show_join(&app);
-    } else {
-        windows::show_main(&app);
-    }
+fn hide_main(app: AppHandle) {
+    windows::hide_main(&app);
 }
 
 #[tauri::command]
 fn quit_app(app: AppHandle) {
     app.exit(0);
-}
-
-#[tauri::command]
-fn popover_height(app: AppHandle, height: f64) {
-    windows::resize_popover(&app, height);
 }
 
 pub fn run() {
@@ -131,21 +120,23 @@ pub fn run() {
             clear_notice,
             copy_code,
             send_waiting,
-            show_main,
+            hide_main,
             quit_app,
-            popover_height,
         ])
         .on_window_event(|window, event| match (window.label(), event) {
-            // Closing the window keeps the session going in the tray.
+            // Closing the screen keeps the session going in the tray.
             (windows::MAIN, WindowEvent::CloseRequested { api, .. }) => {
                 api.prevent_close();
-                let _ = window.hide();
+                windows::hide_main(window.app_handle());
             }
-            (windows::POPOVER | windows::HUD, WindowEvent::CloseRequested { api, .. }) => {
+            (windows::HUD, WindowEvent::CloseRequested { api, .. }) => {
                 api.prevent_close();
             }
-            (windows::POPOVER, WindowEvent::Focused(false)) => windows::popover_blurred(window),
-            (windows::MAIN | windows::POPOVER, WindowEvent::ThemeChanged(_)) => {
+            // Clicking anywhere else puts the panel away.
+            (windows::MAIN, WindowEvent::Focused(false)) => {
+                windows::main_blurred(window.app_handle());
+            }
+            (windows::MAIN, WindowEvent::ThemeChanged(_)) => {
                 if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
                     windows::apply_glass(&webview);
                 }
@@ -164,7 +155,6 @@ pub fn run() {
             app.manage(engine.clone());
 
             windows::create_main(&handle)?;
-            windows::create_popover(&handle)?;
             windows::create_hud(&handle)?;
             windows::create_tray(&handle)?;
 
@@ -207,10 +197,10 @@ pub fn run() {
         .expect("ClipHop could not start");
 
     app.run(|app, event| match event {
-        // An app with no Dock icon is not brought forward by the system when
-        // it opens, so it does that itself.
-        RunEvent::Ready => windows::show_main(app),
-        // Mac: opening the app again while it runs brings the window back.
+        // Opening the app shows its panel under the tray icon, so it is
+        // clear where the app went.
+        RunEvent::Ready => windows::show_at_start(app),
+        // Mac: opening the app again while it runs brings the panel back.
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => windows::show_main(app),
         // No window is ever really closed, but if the system asks: stay in the tray.

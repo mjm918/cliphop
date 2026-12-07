@@ -2,6 +2,7 @@
 name = "cliphop"
 version = "0.1.0"
 description = "Copy on one computer. Paste on another."
+license = "MIT"
 authors = ["ClipHop"]
 edition = "2024"
 
@@ -29,4 +30,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSResponder", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSAnimation", "NSAnimationContext", "NSPasteboard", "NSResponder", "NSWindow"] }

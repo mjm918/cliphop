@@ -37,8 +37,48 @@
   --window-glass: rgba(246, 246, 248, 0.52);
   --window-solid: #f1f1f3;
   --window-edge: inset 0 0 0 0.5px rgba(0, 0, 0, 0.22);
-  --pop-glass: rgba(246, 246, 248, 0.4);
-  --pop-current: rgba(0, 0, 0, 0.06);
+  --menu-edge: 0 10px 28px rgba(0, 0, 0, 0.2), 0 0 0 0.5px rgba(0, 0, 0, 0.2);
+  /* A new row lights up in this colour for a moment. */
+  --wash: rgba(10, 108, 240, 0.14);
+
+  /* Motion. One smooth curve and two springy ones, used everywhere. */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
+  --ease-spring-soft: cubic-bezier(0.34, 1.25, 0.64, 1);
+
+  /* The panel opening under the tray icon. */
+  --panel-in-dur: 280ms;
+  --panel-from-y: -8px;
+  /* One screen sliding out, the next sliding in. */
+  --page-in-dur: 300ms;
+  --page-out-dur: 200ms;
+  --page-slide-distance: 14px;
+  --page-blur: 3px;
+  /* The parts of a screen coming in one after the other. */
+  --rise-dur: 460ms;
+  --rise-distance: 9px;
+  --rise-step: 45ms;
+  /* The digits of the session code. */
+  --digit-dur: 500ms;
+  --digit-distance: 8px;
+  --digit-stagger: 70ms;
+  --digit-blur: 2px;
+  /* Words and icons that change in place. */
+  --text-swap-dur: 240ms;
+  --text-swap-translate-y: 4px;
+  --text-swap-blur: 2px;
+  --icon-swap-dur: 200ms;
+  --icon-swap-blur: 2px;
+  --icon-swap-start-scale: 0.25;
+  /* The menu and the "Allow" question. */
+  --dropdown-open-dur: 250ms;
+  --dropdown-close-dur: 150ms;
+  --dropdown-pre-scale: 0.94;
+  --dropdown-closing-scale: 0.98;
+  --modal-open-dur: 280ms;
+  --modal-close-dur: 150ms;
+  --modal-scale: 0.94;
+  --modal-scale-close: 0.97;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -76,8 +116,8 @@
     --window-glass: rgba(34, 34, 36, 0.5);
     --window-solid: #242426;
     --window-edge: inset 0 0 0 0.5px rgba(255, 255, 255, 0.2);
-    --pop-glass: rgba(44, 44, 46, 0.4);
-    --pop-current: rgba(255, 255, 255, 0.09);
+    --menu-edge: 0 10px 28px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(255, 255, 255, 0.2);
+    --wash: rgba(111, 176, 255, 0.2);
   }
 }
 
@@ -137,6 +177,11 @@ button:focus-visible {
   background: var(--window-glass);
 }
 
+/* Mac: the panel's glass has round corners. Keep the page inside them. */
+html[data-os="macos"] .window {
+  border-radius: 16px;
+}
+
 /* Windows: the system glass already carries the tint. */
 html[data-os="windows"] .window {
   background: transparent;
@@ -149,27 +194,46 @@ html[data-os="linux"] .window {
   box-shadow: var(--window-edge);
 }
 
+/* Everything but the "Allow" question. Each time the panel opens, this
+   comes down from the tray icon (Mac) or up from it (Windows). The number
+   flips between 0 and 1 so the same motion can play again and again. */
+.panel-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  transform-origin: 50% 0;
+}
+
+html[data-os="windows"] .panel-body {
+  --panel-from-y: 8px;
+  transform-origin: 50% 100%;
+}
+
+html:not([data-os="linux"]) .window[data-opened="0"] .panel-body {
+  animation: panel-in-a var(--panel-in-dur) var(--ease-out) backwards;
+}
+
+html:not([data-os="linux"]) .window[data-opened="1"] .panel-body {
+  animation: panel-in-b var(--panel-in-dur) var(--ease-out) backwards;
+}
+
 .toolbar {
+  position: relative;
+  z-index: 5;
   flex: none;
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 8px;
   height: 52px;
-  padding: 0 18px;
-}
-
-/* Room for the Mac's own red, yellow and green buttons. */
-.lights-space {
-  flex: none;
-  width: 60px;
-  height: 12px;
-  pointer-events: none;
+  padding: 0 12px;
 }
 
 .lights {
   flex: none;
   display: flex;
   gap: 8px;
+  margin: 0 6px;
 }
 
 .light {
@@ -213,19 +277,83 @@ html[data-os="linux"] .window {
 
 .toolbar-title {
   flex: 1;
+  padding-left: 6px;
   font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.1px;
   pointer-events: none;
+  animation: text-in var(--text-swap-dur) var(--ease-out) backwards;
+}
+
+.back + .toolbar-title {
+  padding-left: 2px;
 }
 
 .status {
   display: flex;
   align-items: center;
   gap: 6px;
+  margin-right: 4px;
   font-size: 13px;
   color: var(--text-2);
   pointer-events: none;
+  animation: text-in var(--text-swap-dur) var(--ease-out) backwards;
+}
+
+/* The three-dot button and its menu. */
+.more {
+  position: relative;
+  flex: none;
+}
+
+.menu {
+  position: absolute;
+  top: 36px;
+  right: 0;
+  min-width: 184px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--dialog);
+  -webkit-backdrop-filter: blur(40px);
+  backdrop-filter: blur(40px);
+  box-shadow: var(--menu-edge);
+  transform-origin: top right;
+  animation: menu-in var(--dropdown-open-dur) var(--ease-out) backwards;
+}
+
+.menu.closing {
+  pointer-events: none;
+  animation: menu-out var(--dropdown-close-dur) var(--ease-out) forwards;
+}
+
+.menu-note {
+  padding: 5px 9px 4px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.menu-line {
+  height: 0.5px;
+  margin: 4px 9px;
+  background: var(--hairline);
+}
+
+.menu-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 13px;
+  text-align: left;
+}
+
+.menu-item:hover,
+.menu-item:focus-visible {
+  outline: none;
+  background: var(--accent);
+  color: #fff;
 }
 
 .dot {
@@ -241,12 +369,79 @@ html[data-os="linux"] .window {
   animation: pulse 1.2s ease-in-out infinite;
 }
 
+/* The screens. Going forward, the new one comes in from the right and the
+   old one leaves to the left. Going back, the other way round. */
+.screens {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  --page-from-x: 0px;
+}
+
+.screens[data-dir="forward"] {
+  --page-from-x: var(--page-slide-distance);
+}
+
+.screens[data-dir="back"] {
+  --page-from-x: calc(var(--page-slide-distance) * -1);
+}
+
 .screen {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  animation: screen-in 0.34s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: screen-in var(--page-in-dur) var(--ease-out) backwards;
+}
+
+.screen.leaving {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  animation: screen-out var(--page-out-dur) var(--ease-out) forwards;
+}
+
+/* The parts of a screen come in one after the other. `--i` is the place of
+   a part in that row. */
+.rise {
+  animation: rise var(--rise-dur) var(--ease-out) backwards;
+  animation-delay: calc(var(--i, 0) * var(--rise-step) + 60ms);
+}
+
+/* Words that changed in place. */
+.swap {
+  display: inline-block;
+}
+
+.swap,
+.swap-block {
+  animation: text-in var(--text-swap-dur) var(--ease-out) backwards;
+}
+
+/* Two icons in one place: one fades and shrinks away as the other comes. */
+.icon-swap {
+  position: relative;
+  display: inline-grid;
+}
+
+.icon-swap-icon {
+  grid-area: 1 / 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    opacity var(--icon-swap-dur) ease-in-out,
+    filter var(--icon-swap-dur) ease-in-out,
+    transform var(--icon-swap-dur) ease-in-out;
+}
+
+.icon-swap[data-state="a"] .icon-swap-icon[data-icon="b"],
+.icon-swap[data-state="b"] .icon-swap-icon[data-icon="a"] {
+  opacity: 0;
+  filter: blur(var(--icon-swap-blur));
+  transform: scale(var(--icon-swap-start-scale));
 }
 
 /* ----------------------------------------------------------- buttons ---- */
@@ -262,11 +457,12 @@ html[data-os="linux"] .window {
   color: var(--text);
   font-size: 15px;
   font-weight: 600;
+  /* Letting go springs back. Pressing (below) is quick. */
   transition:
     background 0.15s,
     filter 0.15s,
     opacity 0.15s,
-    transform 0.1s;
+    transform 0.4s var(--ease-spring);
 }
 
 .button:hover {
@@ -275,7 +471,8 @@ html[data-os="linux"] .window {
 
 .button:active {
   background: var(--fill-active);
-  transform: scale(0.985);
+  transform: scale(0.975);
+  transition-duration: 0.15s, 0.15s, 0.15s, 0.08s;
 }
 
 .button.medium {
@@ -334,7 +531,7 @@ html[data-os="linux"] .window {
   white-space: nowrap;
   transition:
     background 0.15s,
-    transform 0.1s;
+    transform 0.4s var(--ease-spring);
 }
 
 .small-button:hover,
@@ -345,7 +542,14 @@ html[data-os="linux"] .window {
 .small-button:active,
 .icon-button:active {
   background: var(--fill-active);
-  transform: scale(0.97);
+  transform: scale(0.95);
+  transition-duration: 0.15s, 0.08s;
+}
+
+/* Wide enough for both "Copy Code" and "Copied", so it does not jump. */
+.copy-code {
+  justify-content: center;
+  min-width: 112px;
 }
 
 .small-button.danger {
@@ -372,11 +576,23 @@ html[data-os="linux"] .window {
   background: var(--fill-soft);
   transition:
     background 0.15s,
-    transform 0.1s;
+    transform 0.4s var(--ease-spring);
 }
 
 .icon-button.back {
-  margin-right: -2px;
+  animation: pop-in 0.4s var(--ease-spring) backwards;
+}
+
+/* No fill until it is pointed at or its menu is open. */
+.icon-button.quiet {
+  background: none;
+  color: var(--text-2);
+}
+
+.icon-button.quiet:hover,
+.icon-button.quiet[aria-expanded="true"] {
+  background: var(--fill-hover);
+  color: var(--text);
 }
 
 .icon-button.tiny {
@@ -399,7 +615,9 @@ html[data-os="linux"] .window {
   border: 2px solid var(--spin-track);
   border-top-color: var(--text-2);
   border-radius: 50%;
-  animation: spin 0.9s linear infinite;
+  animation:
+    spin 0.9s linear infinite,
+    fade-in 0.25s backwards;
 }
 
 .spinner.on-accent {
@@ -430,11 +648,22 @@ html[data-os="linux"] .window {
   border-radius: 50%;
   background: #fff;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-  transition: transform 0.24s cubic-bezier(0.3, 0.7, 0.3, 1.25);
+  transition:
+    transform 0.32s var(--ease-spring-soft),
+    width 0.2s var(--ease-out);
 }
 
 .switch.on .knob {
   transform: translateX(16px);
+}
+
+/* While pressed, the knob stretches towards where it is going. */
+.switch:active .knob {
+  width: 22px;
+}
+
+.switch.on:active .knob {
+  transform: translateX(12px);
 }
 
 /* ----------------------------------------------------------- welcome ---- */
@@ -470,6 +699,13 @@ html[data-os="linux"] .window {
   color: #fff;
 }
 
+/* The front square of the mark hops off the back one: a copy, then a paste. */
+.app-icon .mark-front {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: hop 0.7s var(--ease-spring) 0.28s backwards;
+}
+
 .hero-title {
   font-size: 30px;
   line-height: 36px;
@@ -496,7 +732,7 @@ html[data-os="linux"] .window {
   line-height: 16px;
   color: var(--text-2);
   text-align: center;
-  animation: screen-in 0.3s both;
+  animation: text-in var(--text-swap-dur) var(--ease-out) backwards;
 }
 
 .footnote {
@@ -626,6 +862,13 @@ html[data-os="linux"] .window {
   margin-top: 10px;
 }
 
+/* The three groups of digits come in one after the other. */
+.code-group {
+  display: inline-block;
+  animation: digit-in var(--digit-dur) var(--ease-spring) backwards;
+  animation-delay: calc(var(--i, 0) * var(--digit-stagger) + 140ms);
+}
+
 .label {
   font-size: 13px;
   font-weight: 500;
@@ -748,6 +991,8 @@ html[data-os="linux"] .window {
   font-size: 12px;
   line-height: 16px;
   color: var(--text-2);
+  /* No single word left alone on the last line. */
+  text-wrap: balance;
 }
 
 /* -------------------------------------------------------------- live ---- */
@@ -788,7 +1033,8 @@ html[data-os="linux"] .window {
   gap: 1px;
   width: 96px;
   text-align: center;
-  animation: pop-in 0.42s cubic-bezier(0.2, 0.9, 0.3, 1.3) both;
+  animation: pop-in 0.5s var(--ease-spring) backwards;
+  animation-delay: calc(var(--i, 0) * 60ms + 60ms);
 }
 
 .avatar {
@@ -817,6 +1063,25 @@ html[data-os="linux"] .window {
 
 .badge.off {
   background: var(--grey);
+}
+
+.badge {
+  transition: background 0.3s;
+}
+
+/* A ring that goes out from a computer when something is copied on it. */
+.ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--accent);
+  pointer-events: none;
+  animation: ring 0.9s var(--ease-out) both;
+}
+
+.avatar svg,
+.person-name {
+  transition: opacity 0.3s;
 }
 
 .person-name {
@@ -880,7 +1145,15 @@ html[data-os="linux"] .window {
 .clip-slot {
   flex: none;
   overflow: hidden;
-  animation: slide-in 0.36s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+/* A row that just arrived: it opens up, and lights up for a moment. */
+.clip-slot.fresh {
+  animation: slide-in 0.44s var(--ease-out) backwards;
+}
+
+.clip-slot.fresh .row {
+  animation: wash 1.5s ease-out 0.15s backwards;
 }
 
 .row.clip {
@@ -934,7 +1207,7 @@ html[data-os="linux"] .window {
   font-size: 11px;
   font-weight: 600;
   color: var(--accent-text);
-  animation: screen-in 0.3s both;
+  animation: text-in var(--text-swap-dur) var(--ease-out) backwards;
 }
 
 .empty {
@@ -958,7 +1231,16 @@ html[data-os="linux"] .window {
   align-items: center;
   justify-content: center;
   background: var(--scrim);
-  animation: fade-in 0.2s both;
+  animation: fade-in var(--modal-open-dur) var(--ease-out) backwards;
+}
+
+.scrim.closing {
+  pointer-events: none;
+  animation: fade-out var(--modal-close-dur) var(--ease-out) forwards;
+}
+
+.scrim.closing .dialog {
+  animation: dialog-out var(--modal-close-dur) var(--ease-out) forwards;
 }
 
 .dialog {
@@ -974,7 +1256,7 @@ html[data-os="linux"] .window {
   backdrop-filter: blur(40px);
   box-shadow: var(--dialog-edge);
   text-align: center;
-  animation: dialog-in 0.3s cubic-bezier(0.2, 0.9, 0.3, 1.25) both;
+  animation: dialog-in var(--modal-open-dur) var(--ease-spring-soft) backwards;
 }
 
 .dialog-icon {
@@ -1009,128 +1291,6 @@ html[data-os="linux"] .window {
   margin-top: 10px;
 }
 
-/* ----------------------------------------------------------- popover ---- */
-
-.popover {
-  display: flex;
-  flex-direction: column;
-  padding: 8px;
-  border-radius: 16px;
-  background: var(--pop-glass);
-}
-
-html[data-os="windows"] .popover {
-  border-radius: 0;
-  background: transparent;
-}
-
-.pop-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 6px 8px 2px;
-}
-
-.pop-head-text {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.pop-title {
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: -0.1px;
-}
-
-.pop-status {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-2);
-}
-
-.pop-status .dot {
-  width: 7px;
-  height: 7px;
-}
-
-.pop-line {
-  flex: none;
-  height: 0.5px;
-  margin: 6px 8px;
-  background: var(--hairline);
-}
-
-.pop-label {
-  padding: 4px 8px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-2);
-}
-
-.pop-clip {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 44px;
-  padding: 0 8px;
-  border-radius: 8px;
-}
-
-.pop-clip.current {
-  background: var(--pop-current);
-}
-
-.pop-clip-title {
-  overflow: hidden;
-  font-size: 13px;
-  font-weight: 500;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.pop-clip .row-detail {
-  font-size: 11px;
-}
-
-.pop-setting {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  height: 36px;
-  padding: 0 8px;
-  font-size: 13px;
-}
-
-.pop-item {
-  display: flex;
-  align-items: center;
-  width: 100%;
-  height: 32px;
-  padding: 0 8px;
-  border-radius: 8px;
-  font-size: 13px;
-  text-align: left;
-  transition: background 0.1s;
-}
-
-.pop-item:hover {
-  background: var(--fill);
-}
-
-.pop-item:active {
-  background: var(--fill-hover);
-}
-
-.pop-item.danger {
-  color: var(--red);
-}
-
 /* --------------------------------------------------------------- hud ---- */
 
 /* The hint is always dark, like the system's own. */
@@ -1155,7 +1315,12 @@ html[data-os="windows"] .popover {
     0 0 0 0.5px rgba(255, 255, 255, 0.22),
     inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
   color: #f5f5f7;
-  animation: hud-in 0.34s cubic-bezier(0.2, 0.9, 0.3, 1.2) both;
+  animation: hud-in 0.42s var(--ease-spring-soft) both;
+}
+
+/* The arrow drops into its tray. */
+.hud-icon svg {
+  animation: drop-in 0.5s var(--ease-spring) 0.12s backwards;
 }
 
 .hud.leaving {
@@ -1223,10 +1388,74 @@ html[data-os="windows"] .popover {
   }
 }
 
+@keyframes fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+/* Two names for one motion: switching between them plays it again. */
+@keyframes panel-in-a {
+  from {
+    opacity: 0;
+    transform: translateY(var(--panel-from-y)) scale(0.985);
+  }
+}
+
+@keyframes panel-in-b {
+  from {
+    opacity: 0;
+    transform: translateY(var(--panel-from-y)) scale(0.985);
+  }
+}
+
 @keyframes screen-in {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateX(var(--page-from-x));
+    filter: blur(var(--page-blur));
+  }
+}
+
+@keyframes screen-out {
+  to {
+    opacity: 0;
+    transform: translateX(calc(var(--page-from-x) * -1));
+    filter: blur(var(--page-blur));
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(var(--rise-distance));
+  }
+}
+
+@keyframes text-in {
+  from {
+    opacity: 0;
+    transform: translateY(var(--text-swap-translate-y));
+    filter: blur(var(--text-swap-blur));
+  }
+}
+
+@keyframes digit-in {
+  from {
+    opacity: 0;
+    transform: translateY(var(--digit-distance));
+    filter: blur(var(--digit-blur));
+  }
+}
+
+@keyframes hop {
+  from {
+    opacity: 0;
+    transform: translate(-13px, -13px) scale(0.92);
+  }
+
+  35% {
+    opacity: 1;
   }
 }
 
@@ -1237,10 +1466,56 @@ html[data-os="windows"] .popover {
   }
 }
 
+@keyframes drop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-5px);
+  }
+}
+
+@keyframes ring {
+  from {
+    opacity: 0.7;
+    transform: scale(1);
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(1.5);
+  }
+}
+
+@keyframes wash {
+  from {
+    background: var(--wash);
+  }
+}
+
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    transform: scale(var(--dropdown-pre-scale));
+  }
+}
+
+@keyframes menu-out {
+  to {
+    opacity: 0;
+    transform: scale(var(--dropdown-closing-scale));
+  }
+}
+
 @keyframes dialog-in {
   from {
     opacity: 0;
-    transform: scale(0.9);
+    transform: scale(var(--modal-scale));
+  }
+}
+
+@keyframes dialog-out {
+  to {
+    opacity: 0;
+    transform: scale(var(--modal-scale-close));
   }
 }
 
@@ -1296,6 +1571,7 @@ html[data-os="windows"] .popover {
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
     transition-duration: 0.01ms !important;
   }
 
@@ -1319,11 +1595,11 @@ html[data-preview] body {
     radial-gradient(440px 440px at 100% 100%, #9fa3ab, transparent 70%), #c9cbd0;
 }
 
-html[data-preview][data-view="main"]:not([data-os="linux"]) .window {
-  background: rgba(246, 246, 248, 0.8);
+html[data-still] .screen.leaving {
+  display: none;
 }
 
-html[data-preview][data-view="popover"] .popover {
+html[data-preview][data-view="main"]:not([data-os="linux"]) .window {
   background: rgba(246, 246, 248, 0.8);
 }
 
@@ -1334,8 +1610,7 @@ html[data-preview][data-view="popover"] .popover {
       radial-gradient(460px 460px at 0% 100%, #2e3036, transparent 70%), #18191c;
   }
 
-  html[data-preview][data-view="main"]:not([data-os="linux"]) .window,
-  html[data-preview][data-view="popover"] .popover {
+  html[data-preview][data-view="main"]:not([data-os="linux"]) .window {
     background: rgba(44, 44, 46, 0.8);
   }
 }

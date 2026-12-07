@@ -1,7 +1,18 @@
-import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type CSSProperties,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import {
   api,
+  appVersion,
   onOpenJoin,
+  onPanelOpen,
   startOnJoin,
   windowControls,
   type AppState,
@@ -21,22 +32,32 @@ import {
   thisComputerInline,
   bytes,
 } from "./format";
-import { Back, Check, ClipGlyph, Computer, CopyIcon, Lock, Mark } from "./icons";
+import { Back, Check, ClipGlyph, Computer, CopyIcon, Lock, Mark, More } from "./icons";
+import { IconSwap, PAGE_OUT_MS, Swap, useLingering } from "./motion";
 import { useAppState, useNow } from "./useAppState";
 
 type Screen = "welcome" | "join" | "host" | "live";
+
+/** Where each screen sits, from left to right. Going to a screen further
+ *  right slides forward. Going to one further left slides back. */
+const PLACE: Record<Screen, number> = { welcome: 0, join: 1, host: 1, live: 2 };
+
+/** A place in a row of things that come in one after the other. */
+const turn = (place: number) => ({ "--i": place }) as CSSProperties;
 
 export function MainWindow() {
   const { state, ready } = useAppState();
   // Which of the two "no session" screens is up.
   const [joining, setJoining] = useState(startOnJoin);
+  // Goes up each time the tray panel opens, to play the opening motion again.
+  const [opened, setOpened] = useState(0);
 
   useEffect(() => {
     document.documentElement.dataset.os = state.os;
   }, [state.os]);
 
-  // "Join with a Code" in the tray panel lands on the code entry screen.
   useEffect(() => onOpenJoin(() => setJoining(true)), []);
+  useEffect(() => onPanelOpen(() => setOpened((count) => count + 1)), []);
 
   useEffect(() => {
     if (state.phase === "connecting" || state.phase === "pending") setJoining(true);
@@ -59,7 +80,10 @@ export function MainWindow() {
   })();
 
   const inSession = screen === "host" || screen === "live";
-  const request = state.hosting ? state.requests[0] : undefined;
+  const busy = state.phase === "connecting" || state.phase === "pending";
+  const waiting = state.hosting ? state.requests[0] : undefined;
+  // The question stays up for a moment after the answer, to fade out.
+  const { shown: request, leaving: answered } = useLingering(waiting);
 
   const leaveJoin = () => {
     setJoining(false);
@@ -67,23 +91,85 @@ export function MainWindow() {
     else if (state.notice) void api.clearNotice();
   };
 
+  // Esc goes back from the code entry screen, and puts the panel away from
+  // anywhere else. Linux has a normal window, so Esc does nothing there.
+  useEffect(() => {
+    if (state.os === "linux") return;
+    const key = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || waiting) return;
+      if (screen === "join" && !busy) leaveJoin();
+      else void api.hideMain();
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  });
+
   return (
-    <div className="window">
-      <Toolbar
-        os={state.os}
-        title={inSession ? "Session" : screen === "join" ? "Join a Session" : ""}
-        onBack={screen === "join" ? leaveJoin : undefined}
-        status={inSession ? <Status reconnecting={state.phase === "reconnecting"} /> : null}
-      />
-      {ready && (
-        <main key={screen} className={`screen screen-${screen}`} aria-hidden={request ? true : undefined}>
-          {screen === "welcome" && <Welcome state={state} onJoin={() => setJoining(true)} />}
-          {screen === "join" && <Join state={state} />}
-          {screen === "host" && <Host state={state} />}
-          {screen === "live" && <Live state={state} />}
+    <div className="window" data-opened={opened % 2}>
+      <div className="panel-body">
+        <Toolbar
+          os={state.os}
+          title={inSession ? "Session" : screen === "join" ? "Join a Session" : ""}
+          onBack={screen === "join" ? leaveJoin : undefined}
+          status={inSession ? <Status reconnecting={state.phase === "reconnecting"} /> : null}
+        />
+        {ready && (
+          <Screens screen={screen} state={state} hidden={Boolean(request)} onJoin={() => setJoining(true)} />
+        )}
+      </div>
+      {request && <AllowDialog key={request.id} request={request} closing={answered} />}
+    </div>
+  );
+}
+
+// ------------------------------------------------------------ screens ----
+
+/**
+ * Shows the screen that is up now. When it changes, the old screen stays
+ * for a moment and slides out while the new one slides in.
+ */
+function Screens(props: { screen: Screen; state: AppState; hidden: boolean; onJoin: () => void }) {
+  const [current, setCurrent] = useState(props.screen);
+  const [leaving, setLeaving] = useState<{ screen: Screen; state: AppState } | null>(null);
+  const [dir, setDir] = useState<"none" | "forward" | "back">("none");
+  // What the screen on show was last drawn with. A screen that is leaving
+  // keeps this, so a session that just ended does not go blank on its way out.
+  const drawn = useRef(props.state);
+
+  if (props.screen !== current) {
+    setLeaving({ screen: current, state: drawn.current });
+    setDir(PLACE[props.screen] >= PLACE[current] ? "forward" : "back");
+    setCurrent(props.screen);
+  }
+
+  useEffect(() => {
+    drawn.current = props.state;
+  });
+
+  useEffect(() => {
+    if (!leaving) return;
+    const timer = setTimeout(() => setLeaving(null), PAGE_OUT_MS);
+    return () => clearTimeout(timer);
+  }, [leaving]);
+
+  const pages = [{ screen: current, state: props.state, out: false }];
+  if (leaving && leaving.screen !== current) pages.unshift({ ...leaving, out: true });
+
+  return (
+    <div className="screens" data-dir={dir} aria-hidden={props.hidden ? true : undefined}>
+      {pages.map((page) => (
+        <main
+          key={page.screen}
+          className={page.out ? `screen screen-${page.screen} leaving` : `screen screen-${page.screen}`}
+          aria-hidden={page.out ? true : undefined}
+          inert={page.out}
+        >
+          {page.screen === "welcome" && <Welcome state={page.state} onJoin={props.onJoin} />}
+          {page.screen === "join" && <Join state={page.state} />}
+          {page.screen === "host" && <Host state={page.state} />}
+          {page.screen === "live" && <Live state={page.state} />}
         </main>
-      )}
-      {request && <AllowDialog key={request.id} request={request} />}
+      ))}
     </div>
   );
 }
@@ -91,25 +177,27 @@ export function MainWindow() {
 // ------------------------------------------------------------ toolbar ----
 
 function Toolbar(props: { os: Os; title: string; onBack?: () => void; status: ReactNode }) {
+  // Linux has a normal window: it can be dragged, and it has window buttons.
+  const framed = props.os === "linux";
   return (
-    <header className="toolbar" data-tauri-drag-region>
-      {props.os === "macos" ? <div className="lights-space" /> : <Lights os={props.os} />}
+    <header className="toolbar" data-tauri-drag-region={framed ? "" : undefined}>
+      {framed && <Lights />}
       {props.onBack && (
         <button type="button" className="icon-button back" aria-label="Back" onClick={props.onBack}>
           <Back />
         </button>
       )}
-      <div className="toolbar-title">{props.title}</div>
+      <div key={props.title} className="toolbar-title">
+        {props.title}
+      </div>
       {props.status}
+      <MoreMenu />
     </header>
   );
 }
 
-/** The red, yellow and green buttons, drawn by us on Windows and Linux. */
-function Lights({ os }: { os: Os }) {
-  // Windows has no taskbar button to minimize to, so yellow hides the window
-  // into the tray, the same as red.
-  const tuckAway = os === "windows" ? windowControls.hide : windowControls.minimize;
+/** The red and yellow window buttons, drawn by us on Linux. */
+function Lights() {
   return (
     <div className="lights">
       <button type="button" className="light light-close" aria-label="Close" onClick={() => void windowControls.close()}>
@@ -117,7 +205,7 @@ function Lights({ os }: { os: Os }) {
           <path d="M3.6 3.6l4.8 4.8M8.4 3.6l-4.8 4.8" />
         </svg>
       </button>
-      <button type="button" className="light light-min" aria-label={os === "windows" ? "Hide" : "Minimize"} onClick={() => void tuckAway()}>
+      <button type="button" className="light light-min" aria-label="Minimize" onClick={() => void windowControls.minimize()}>
         <svg viewBox="0 0 12 12" aria-hidden="true">
           <path d="M3 6h6" />
         </svg>
@@ -127,11 +215,70 @@ function Lights({ os }: { os: Os }) {
   );
 }
 
+/** The three-dot menu: which version this is, and Quit. */
+function MoreMenu() {
+  const [open, setOpen] = useState(false);
+  const { shown, leaving } = useLingering(open ? true : undefined);
+  const [version, setVersion] = useState("");
+  const root = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    void appVersion()
+      .then(setVersion)
+      .catch(() => {});
+    // The panel was put away with the menu open: start closed next time.
+    return onPanelOpen(() => setOpen(false));
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const away = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const key = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      // Esc closes the menu only, not the whole panel.
+      event.stopPropagation();
+      setOpen(false);
+    };
+    document.addEventListener("pointerdown", away);
+    document.addEventListener("keydown", key, true);
+    return () => {
+      document.removeEventListener("pointerdown", away);
+      document.removeEventListener("keydown", key, true);
+    };
+  }, [open]);
+
+  return (
+    <div className="more" ref={root}>
+      <button
+        type="button"
+        className="icon-button quiet"
+        aria-label="More"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((was) => !was)}
+      >
+        <More />
+      </button>
+      {shown && (
+        <div className={leaving ? "menu closing" : "menu"} role="menu">
+          <div className="menu-note">ClipHop {version}</div>
+          <div className="menu-line" aria-hidden="true" />
+          <button type="button" role="menuitem" className="menu-item" onClick={() => void api.quit()}>
+            Quit ClipHop
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Status({ reconnecting }: { reconnecting: boolean }) {
   return (
     <div className="status" role="status">
       <span className={reconnecting ? "dot dot-wait" : "dot"} aria-hidden="true" />
-      {reconnecting ? "Reconnecting…" : "Live"}
+      <Swap>{reconnecting ? "Reconnecting…" : "Live"}</Swap>
     </div>
   );
 }
@@ -144,24 +291,33 @@ function Welcome({ state, onJoin }: { state: AppState; onJoin: () => void }) {
     <>
       <div className="welcome-body">
         <div className="hero">
-          <div className="app-icon" aria-hidden="true">
+          <div className="app-icon rise" style={turn(0)} aria-hidden="true">
             <Mark cover="#2B2B2E" />
           </div>
-          <h1 className="hero-title">ClipHop</h1>
-          <p className="hero-text">
+          <h1 className="hero-title rise" style={turn(1)}>
+            ClipHop
+          </h1>
+          <p className="hero-text rise" style={turn(2)}>
             Copy on one computer.
             <br />
             Paste on another.
           </p>
         </div>
         <div className="stack">
-          <button type="button" className="button primary" disabled={starting} onClick={() => void api.start().catch(() => {})}>
+          <button
+            type="button"
+            className="button primary rise"
+            style={turn(3)}
+            disabled={starting}
+            onClick={() => void api.start().catch(() => {})}
+          >
             {starting && <span className="spinner on-accent" aria-hidden="true" />}
-            {starting ? "Starting…" : "Start a Session"}
+            <Swap>{starting ? "Starting…" : "Start a Session"}</Swap>
           </button>
           <button
             type="button"
-            className="button"
+            className="button rise"
+            style={turn(4)}
             disabled={starting}
             onClick={() => {
               if (state.notice) void api.clearNotice();
@@ -177,7 +333,7 @@ function Welcome({ state, onJoin }: { state: AppState; onJoin: () => void }) {
           )}
         </div>
       </div>
-      <footer className="footnote">
+      <footer className="footnote rise" style={turn(5)}>
         <Lock />
         <p>No account. Only your computers can read it.</p>
       </footer>
@@ -200,6 +356,8 @@ function Join({ state }: { state: AppState }) {
   const groups = busy && state.code ? state.code.split(" ") : typed;
   const full = groups.join("").length === 12;
   const error = state.notice ?? problem;
+  const hint =
+    state.phase === "pending" ? "Click Allow on the other computer." : "The other computer can be on any network.";
 
   useEffect(() => {
     boxes.current[0]?.focus();
@@ -258,47 +416,56 @@ function Join({ state }: { state: AppState }) {
 
   return (
     <div className="join-body">
-      <div className="heading">
+      <div className="heading rise" style={turn(0)}>
         <h1 className="title">Enter the session code</h1>
         <p className="subtitle">It is on the computer that started the session.</p>
       </div>
-      <div className={shaking ? "code-boxes shake" : "code-boxes"}>
-        {groups.map((value, index) => (
-          <input
-            key={index}
-            ref={(element) => {
-              boxes.current[index] = element;
-            }}
-            className="code-box"
-            aria-label={`Digits ${index * 4 + 1} to ${index * 4 + 4}`}
-            aria-invalid={error ? true : undefined}
-            inputMode="numeric"
-            autoComplete="off"
-            spellCheck={false}
-            maxLength={4}
-            disabled={busy}
-            value={value}
-            onChange={(event) => change(index, event.target.value)}
-            onPaste={(event) => paste(index, event)}
-            onKeyDown={(event) => keyDown(index, event)}
-          />
-        ))}
+      {/* Two boxes, so the shake does not start the coming-in motion again. */}
+      <div className={shaking ? "shake" : undefined}>
+        <div className="code-boxes rise" style={turn(1)}>
+          {groups.map((value, index) => (
+            <input
+              key={index}
+              ref={(element) => {
+                boxes.current[index] = element;
+              }}
+              className="code-box"
+              aria-label={`Digits ${index * 4 + 1} to ${index * 4 + 4}`}
+              aria-invalid={error ? true : undefined}
+              inputMode="numeric"
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={4}
+              disabled={busy}
+              value={value}
+              onChange={(event) => change(index, event.target.value)}
+              onPaste={(event) => paste(index, event)}
+              onKeyDown={(event) => keyDown(index, event)}
+            />
+          ))}
+        </div>
       </div>
-      <button type="button" className="button primary wide" disabled={!full || busy} onClick={submit}>
+      <button
+        type="button"
+        className="button primary wide rise"
+        style={turn(2)}
+        disabled={!full || busy}
+        onClick={submit}
+      >
         {busy && <span className="spinner on-accent" aria-hidden="true" />}
-        {state.phase === "pending" ? "Waiting for Allow…" : busy ? "Looking for the session…" : "Join"}
+        <Swap>{state.phase === "pending" ? "Waiting for Allow…" : busy ? "Looking for the session…" : "Join"}</Swap>
       </button>
-      {error ? (
-        <p className="hint problem" role="alert">
-          {error}
-        </p>
-      ) : (
-        <p className="hint">
-          {state.phase === "pending"
-            ? "Click Allow on the other computer."
-            : "The other computer can be on any network."}
-        </p>
-      )}
+      <div className="rise" style={turn(3)}>
+        {error ? (
+          <p key={error} className="hint problem swap-block" role="alert">
+            {error}
+          </p>
+        ) : (
+          <p key={hint} className="hint swap-block">
+            {hint}
+          </p>
+        )}
+      </div>
     </div>
   );
 }
@@ -309,12 +476,18 @@ function Host({ state }: { state: AppState }) {
   return (
     <div className="host-body">
       <div className="code-block">
-        <div className="label">Session code</div>
-        <h1 className="big-code">{state.code}</h1>
-        <p className="subtitle">Type this code on your other computer.</p>
-        <CopyCode />
+        <div className="label rise" style={turn(0)}>
+          Session code
+        </div>
+        <BigCode code={state.code ?? ""} />
+        <p className="subtitle rise" style={turn(3)}>
+          Type this code on your other computer.
+        </p>
+        <div className="rise" style={turn(4)}>
+          <CopyCode />
+        </div>
       </div>
-      <section className="section">
+      <section className="section rise" style={turn(5)}>
         <h2 className="section-title">Computers</h2>
         <div className="group">
           <div className="row">
@@ -336,7 +509,7 @@ function Host({ state }: { state: AppState }) {
           </div>
         </div>
       </section>
-      <footer className="bar">
+      <footer className="bar rise" style={turn(6)}>
         <p>The session stays on while {thisComputerInline(state.os)} is on.</p>
         <button type="button" className="small-button danger" onClick={() => void api.end()}>
           End Session
@@ -346,16 +519,32 @@ function Host({ state }: { state: AppState }) {
   );
 }
 
+/** The session code. Its three groups of digits come in one after the other. */
+function BigCode({ code }: { code: string }) {
+  return (
+    <h1 className="big-code">
+      {code.split(" ").map((group, index) => (
+        <span key={index}>
+          {index > 0 && " "}
+          <span className="code-group" style={turn(index)}>
+            {group}
+          </span>
+        </span>
+      ))}
+    </h1>
+  );
+}
+
 function CopyCode() {
   const [copied, flash] = useFlash();
   return (
     <button
       type="button"
-      className="small-button with-icon"
+      className="small-button with-icon copy-code"
       onClick={() => void api.copyCode().then(flash).catch(() => {})}
     >
-      {copied ? <Check size={13} /> : <CopyIcon />}
-      {copied ? "Copied" : "Copy Code"}
+      <IconSwap on={copied} first={<CopyIcon />} second={<Check size={13} />} />
+      <Swap>{copied ? "Copied" : "Copy Code"}</Swap>
     </button>
   );
 }
@@ -380,15 +569,39 @@ function Live({ state }: { state: AppState }) {
   const [copied, flash] = useFlash();
   const others = state.devices.filter((d) => !d.me && d.online).length;
 
+  // Rows that are here when the screen opens come in with the screen. Rows
+  // that arrive later slide in on their own.
+  const settled = useRef(false);
+  useEffect(() => {
+    settled.current = true;
+  }, []);
+
+  // A new copy: a ring goes out from the computer it came from.
+  const newest = state.clips[0];
+  const lastClip = useRef(newest?.id);
+  const [ring, setRing] = useState<{ device: string; count: number } | null>(null);
+  useEffect(() => {
+    if (!newest || newest.id === lastClip.current) return;
+    lastClip.current = newest.id;
+    const from = state.devices.find((d) => (newest.mine ? d.me : !d.me && d.name === newest.origin));
+    if (from) setRing((old) => ({ device: from.id, count: (old?.count ?? 0) + 1 }));
+  }, [newest, state.devices]);
+
   return (
     <div className="live-body">
       <div className={state.devices.length > 3 ? "people many" : "people"}>
-        {state.devices.map((device) => (
-          <Person key={device.id} device={device} os={state.os} />
+        {state.devices.map((device, index) => (
+          <Person
+            key={device.id}
+            device={device}
+            os={state.os}
+            place={index}
+            ring={ring?.device === device.id ? ring.count : 0}
+          />
         ))}
       </div>
 
-      <div className="group">
+      <div className="group rise" style={turn(1)}>
         <div className="setting">
           <div className="setting-name">Session Code</div>
           <div className="setting-code">{state.code}</div>
@@ -398,36 +611,38 @@ function Live({ state }: { state: AppState }) {
             aria-label="Copy session code"
             onClick={() => void api.copyCode().then(flash).catch(() => {})}
           >
-            {copied ? <Check size={13} /> : <CopyIcon />}
+            <IconSwap on={copied} first={<CopyIcon />} second={<Check size={13} />} />
           </button>
         </div>
         <div className="divider flush" aria-hidden="true" />
         <div className="setting">
           <div className="setting-name">Share My Clipboard</div>
-          <div className="setting-value">{state.sharing ? "On" : "Paused"}</div>
+          <div className="setting-value">
+            <Swap>{state.sharing ? "On" : "Paused"}</Swap>
+          </div>
           <Switch on={state.sharing} label="Share my clipboard" onChange={(on) => void api.setSharing(on)} />
         </div>
       </div>
 
-      <section className="section recent">
+      <section className="section recent rise" style={turn(2)}>
         <h2 className="section-title">Recent</h2>
         <div className="group scroll">
           {state.clips.length === 0 ? (
             <div className="empty">
-              {others > 0 ? "Nothing copied yet." : "Waiting for the other computer to come back."}
+              <Swap>{others > 0 ? "Nothing copied yet." : "Waiting for the other computer to come back."}</Swap>
             </div>
           ) : (
             state.clips.map((clip, index) => (
-              <div key={clip.id} className="clip-slot">
+              <ClipSlot key={clip.id} settled={settled}>
                 {index > 0 && <div className="divider" aria-hidden="true" />}
                 <ClipRow clip={clip} os={state.os} now={now} />
-              </div>
+              </ClipSlot>
             ))
           )}
         </div>
       </section>
 
-      <footer className="bar">
+      <footer className="bar rise" style={turn(3)}>
         <p>
           Copy text or files here.
           <br />
@@ -439,10 +654,19 @@ function Live({ state }: { state: AppState }) {
   );
 }
 
-function Person({ device, os }: { device: Device; os: Os }) {
+/** One row in the list of copied things. A row that arrives after the screen
+ *  is up slides in and lights up for a moment. */
+function ClipSlot({ settled, children }: { settled: RefObject<boolean>; children: ReactNode }) {
+  const [fresh] = useState(() => settled.current);
+  return <div className={fresh ? "clip-slot fresh" : "clip-slot"}>{children}</div>;
+}
+
+function Person(props: { device: Device; os: Os; place: number; ring: number }) {
+  const { device, os } = props;
   return (
-    <div className={device.online ? "person" : "person away"}>
+    <div className={device.online ? "person" : "person away"} style={turn(props.place)}>
       <div className="avatar" aria-hidden="true">
+        {props.ring > 0 && <span key={props.ring} className="ring" />}
         <Computer os={device.os} />
         <span className={device.online ? "badge" : "badge off"} />
       </div>
@@ -454,7 +678,7 @@ function Person({ device, os }: { device: Device; os: Os }) {
   );
 }
 
-export function Switch(props: { on: boolean; label: string; onChange: (on: boolean) => void }) {
+function Switch(props: { on: boolean; label: string; onChange: (on: boolean) => void }) {
   return (
     <button
       type="button"
@@ -493,7 +717,7 @@ function ClipRow({ clip, os, now }: { clip: Clip; os: Os; now: number }) {
       ) : (
         <div className="row-text">
           <div className="row-title">{clip.title}</div>
-          <div className={clip.status === "failed" ? "row-detail problem" : "row-detail"}>
+          <div key={clip.status} className={clip.status === "failed" ? "row-detail problem swap-block" : "row-detail swap-block"}>
             {clip.status === "failed"
               ? clip.mine
                 ? "Could not be sent"
@@ -534,20 +758,20 @@ function EndButton({ hosting, others }: { hosting: boolean; others: number }) {
   };
   return (
     <button type="button" className="small-button danger" onClick={click}>
-      {!hosting ? "Leave Session" : sure ? "End for Everyone?" : "End Session"}
+      <Swap>{!hosting ? "Leave Session" : sure ? "End for Everyone?" : "End Session"}</Swap>
     </button>
   );
 }
 
 // -------------------------------------------------------------- allow ----
 
-function AllowDialog({ request }: { request: JoinRequest }) {
+function AllowDialog({ request, closing }: { request: JoinRequest; closing: boolean }) {
   const allow = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     allow.current?.focus();
   }, []);
   return (
-    <div className="scrim">
+    <div className={closing ? "scrim closing" : "scrim"} inert={closing}>
       <div className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="allow-title" aria-describedby="allow-text">
         <div className="dialog-icon" aria-hidden="true">
           <Computer os={request.os} size={30} weight={1.6} />

@@ -3,7 +3,7 @@
 //
 // Pick what to look at with the address:
 //   ?view=main&screen=welcome|join|joining|host|allow|live|empty
-//   ?view=popover        ?view=hud        add &os=windows or &os=linux, &still
+//   ?view=hud        add &os=windows or &os=linux, &still
 
 import type { AppState, Clip, Device, View } from "./bridge";
 
@@ -17,8 +17,7 @@ export const startOnJoin = screen === "join";
 if (params.has("still")) document.documentElement.dataset.still = "1";
 
 export function view(): View {
-  const wanted = params.get("view");
-  return wanted === "popover" || wanted === "hud" ? wanted : "main";
+  return params.get("view") === "hud" ? "hud" : "main";
 }
 
 const me: Device = { id: "a", name: "MacBook Pro", os, online: true, host: true, me: true };
@@ -87,6 +86,34 @@ function set(next: AppState) {
   state = next;
   listeners.forEach((listener) => listener(state));
 }
+
+// Design work: change the made-up state from the browser console, to watch
+// the motion that goes with it. For example `demo.copy()`.
+Object.assign(window, {
+  demo: {
+    /** Something new is copied, here (`true`) or on another computer. */
+    copy: (mine = false) =>
+      set({
+        ...state,
+        clips: [
+          clip({
+            title: mine ? "Meeting moved to 3 pm" : "https://example.com/invoice/2041",
+            origin: mine ? "MacBook Pro" : "Office-PC",
+            mine,
+            status: mine ? "sent" : "ready",
+            ts: Date.now(),
+            on_clipboard: true,
+          }),
+          ...state.clips.map((old) => ({ ...old, on_clipboard: false })),
+        ],
+      }),
+    /** Another computer asks to join. */
+    ask: () => set({ ...state, requests: [{ id: "b", name: "Office-PC", os: "windows" }] }),
+    /** The last computer in the list goes offline, or comes back. */
+    away: (gone = true) =>
+      set({ ...state, devices: state.devices.map((d, i, all) => (i === all.length - 1 ? { ...d, online: !gone } : d)) }),
+  },
+});
 
 export function onState(handler: (state: AppState) => void): () => void {
   listeners.add(handler);

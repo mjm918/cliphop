@@ -3,6 +3,7 @@
 // When a page is opened in a plain browser (during design work, with
 // `pnpm dev`), there is no Rust side, so a small stand-in answers instead.
 
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -67,7 +68,7 @@ export interface AppState {
   notice: string | null;
 }
 
-export type View = "main" | "popover" | "hud";
+export type View = "main" | "hud";
 
 const inApp = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 const preview = import.meta.env.DEV && !inApp ? await import("./preview") : null;
@@ -76,7 +77,7 @@ const preview = import.meta.env.DEV && !inApp ? await import("./preview") : null
 export function currentView(): View {
   if (preview) return preview.view();
   const label = inApp ? getCurrentWindow().label : "main";
-  return label === "popover" || label === "hud" ? label : "main";
+  return label === "hud" ? "hud" : "main";
 }
 
 /** A first guess at the system, used until the app says for sure. */
@@ -122,11 +123,15 @@ export const api = {
   clearNotice: () => call<void>("clear_notice"),
   copyCode: () => call<void>("copy_code"),
   sendWaiting: (id: string) => call<void>("send_waiting", { id }),
-  /** Opens the main window. With `join`, on the screen where the code is typed. */
-  showMain: (join = false) => call<void>("show_main", { join }),
+  /** Puts the app's screen away. The session keeps going. */
+  hideMain: () => call<void>("hide_main"),
   quit: () => call<void>("quit_app"),
-  popoverHeight: (height: number) => call<void>("popover_height", { height }),
 };
+
+/** The app's version, like "0.1.0". */
+export function appVersion(): Promise<string> {
+  return inApp ? getVersion() : Promise.resolve("0.1.0");
+}
 
 /** Calls `handler` with every new state. Returns a function that stops it. */
 export function onState(handler: (state: AppState) => void): () => void {
@@ -142,16 +147,22 @@ export function onHud(handler: (text: string) => void): () => void {
   return () => void stop.then((off) => off());
 }
 
-/** Calls `handler` when the tray panel asks for the code entry screen. */
+/** Calls `handler` when the app asks for the code entry screen. */
 export function onOpenJoin(handler: () => void): () => void {
   if (preview) return () => {};
   const stop = listen("open-join", () => handler());
   return () => void stop.then((off) => off());
 }
 
-/** The window buttons drawn by the page on Windows and Linux. */
+/** Calls `handler` every time the tray panel opens. */
+export function onPanelOpen(handler: () => void): () => void {
+  if (preview) return () => {};
+  const stop = listen("panel-open", () => handler());
+  return () => void stop.then((off) => off());
+}
+
+/** The window buttons drawn by the page on Linux. */
 export const windowControls = {
   close: () => (inApp ? getCurrentWindow().close() : Promise.resolve()),
   minimize: () => (inApp ? getCurrentWindow().minimize() : Promise.resolve()),
-  hide: () => (inApp ? getCurrentWindow().hide() : Promise.resolve()),
 };

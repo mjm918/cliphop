@@ -12,11 +12,12 @@
 <p align="center">
   <a href="https://github.com/mjm918/cliphop/releases/latest"><img src="https://img.shields.io/github/v/release/mjm918/cliphop?label=download" alt="Download the latest release"></a>
   <a href="https://github.com/mjm918/cliphop/actions/workflows/ci.yml"><img src="https://github.com/mjm918/cliphop/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screens-dark.png">
-  <img src="docs/screens-light.png" alt="Three ClipHop windows: a session code, a request to join, and a list of copied things shared between three computers">
+  <img src="docs/screens-light.png" alt="Three views of the ClipHop panel: a session code, a request to join, and a list of copied things shared between three computers">
 </picture>
 
 ## What it does
@@ -57,9 +58,10 @@ first open:
 
 ## Use it
 
-ClipHop lives in the menu bar (Mac) or the tray (Windows, Linux). It has no
-Dock icon. Click its icon to start or join a session, see what was copied, or
-quit.
+ClipHop lives in the menu bar (Mac) or the tray (Windows). Click its icon and
+the app drops down from it. Click anywhere else and it goes away again. There
+is no Dock icon and no other window. (On Linux it is a normal window, see
+[Limits](#limits).)
 
 1. Open ClipHop on the first computer and click **Start a Session**. It shows a
    12-digit code.
@@ -71,8 +73,10 @@ quit.
 Good to know:
 
 - The session stays on for as long as the first computer keeps the app running.
-  Closing the window does not stop it. To stop the app, click its icon and
-  choose **Quit ClipHop**.
+  Putting the panel away does not stop it. To stop the app, click **⋯** in the
+  panel and choose **Quit ClipHop**.
+- When another computer asks to join, the panel opens by itself with the
+  question. It does not take the keyboard from what you are typing.
 - More computers can join with the same code. Each one needs one **Allow**.
 - A file bigger than 100 MB waits for you to click **Send** first.
 - Turn off **Share My Clipboard** when you want to copy something only for
@@ -104,10 +108,10 @@ Good to know:
   by machines on every change (see [Tests](#tests)), but have had little use on
   real desks so far. If something is off, please
   [open an issue](https://github.com/mjm918/cliphop/issues).
+- Linux trays do not say when they are clicked or where they are, and some
+  Linux desktops show no tray at all. So on Linux ClipHop is a normal window
+  with a taskbar button, and the tray icon shows a small menu.
 - Linux has no frosted glass, so the window is solid there.
-- Linux trays do not report clicks, so the tray icon shows a small menu instead
-  of the panel. Some Linux desktops show no tray at all, so on Linux the window
-  also keeps its taskbar button.
 - Between two different networks it needs the internet, and iroh's public
   services to be up. On one shared network the computers find each other
   without them.
@@ -166,3 +170,7 @@ CLIPHOP_PROFILE=b ./target/debug/cliphop
 
 GitHub then builds the installers for all three systems and publishes the
 release once every build is done.
+
+## License
+
+[MIT](LICENSE)

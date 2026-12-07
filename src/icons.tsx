@@ -15,7 +15,7 @@ export function Mark({ size = 44, cover }: { size?: number; cover: string }) {
   return (
     <svg width={size} height={size} viewBox="0 0 44 44" {...line} strokeWidth={2.6} aria-hidden="true">
       <rect x="5" y="5" width="21" height="21" rx="6" />
-      <rect x="18" y="18" width="21" height="21" rx="6" fill={cover} />
+      <rect className="mark-front" x="18" y="18" width="21" height="21" rx="6" fill={cover} />
     </svg>
   );
 }
@@ -42,6 +42,17 @@ export function Check({ size = 11 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 12 12" {...line} strokeWidth={1.8} aria-hidden="true">
       <path d="M2.5 6.5l2.5 2.5 4.5-5.5" />
+    </svg>
+  );
+}
+
+/** Three dots: the menu with the things that are not needed often. */
+export function More() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <circle cx="3" cy="8" r="1.4" />
+      <circle cx="8" cy="8" r="1.4" />
+      <circle cx="13" cy="8" r="1.4" />
     </svg>
   );
 }

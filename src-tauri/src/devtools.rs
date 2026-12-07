@@ -6,18 +6,25 @@
 //! - `CLIPHOP_AUTO=idle` does nothing at the start.
 //! - `CLIPHOP_AUTO_ALLOW=1` answers "Allow" to every join request.
 //! - `CLIPHOP_AUTO_DIR=<folder>`: making an empty file there named `allow`,
-//!   `popover`, `main` or `join` allows the waiting computers, opens the tray
-//!   panel, shows the main window, or shows it on the code entry screen. The
-//!   file is removed once acted on.
-//! - `CLIPHOP_AUTO_POS=<x>,<y>` puts the main window there, so two copies do
-//!   not sit on top of each other.
+//!   `main`, `join` or `hide` allows the waiting computers, shows the app's
+//!   screen, shows it on the code entry page, or puts it away. The file is
+//!   removed once acted on.
+//! - `CLIPHOP_AUTO_POS=<x>,<y>` puts the screen there instead of under the
+//!   tray icon, so two copies do not sit on top of each other.
 //!
 //! With `CLIPHOP_AUTO` set, every change of state is printed as one line
-//! starting with `AUTO`.
+//! starting with `AUTO`. The screen then never takes the keyboard, and stays
+//! open when something else is clicked, so a script can look at it while the
+//! person at the computer keeps working. `CLIPHOP_AUTO_PANEL=real` turns
+//! that off again, to check how the panel behaves for real.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
-use tauri::{AppHandle, LogicalPosition, Manager};
+use tauri::AppHandle;
 
 use crate::{engine::Engine, windows};
 
@@ -28,13 +35,15 @@ pub fn start(engine: Arc<Engine>, app: AppHandle) {
     let allow = std::env::var("CLIPHOP_AUTO_ALLOW").is_ok_and(|v| v == "1");
     let orders = std::env::var("CLIPHOP_AUTO_DIR").ok().map(PathBuf::from);
 
-    if let Some((x, y)) = std::env::var("CLIPHOP_AUTO_POS").ok().and_then(|v| {
+    let real_panel = std::env::var("CLIPHOP_AUTO_PANEL").is_ok_and(|v| v == "real");
+    windows::TEST_RUN.store(!real_panel, Ordering::SeqCst);
+    if let Some((Ok(x), Ok(y))) = std::env::var("CLIPHOP_AUTO_POS").ok().and_then(|v| {
         v.split_once(',')
             .map(|(x, y)| (x.parse::<f64>(), y.parse::<f64>()))
     }) {
-        if let (Ok(x), Ok(y), Some(window)) = (x, y, app.get_webview_window(windows::MAIN)) {
-            let _ = window.set_position(LogicalPosition::new(x, y));
-        }
+        *windows::TEST_PLACE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((x, y));
     }
 
     let driver = engine.clone();
@@ -70,14 +79,14 @@ pub fn start(engine: Arc<Engine>, app: AppHandle) {
                     engine.answer_join(&request.id, true);
                 }
             }
-            if ordered("popover") {
-                windows::open_popover_at_tray(&app);
-            }
             if ordered("main") {
                 windows::show_main(&app);
             }
             if ordered("join") {
                 windows::show_join(&app);
+            }
+            if ordered("hide") {
+                windows::hide_main(&app);
             }
 
             let devices: Vec<String> = ui

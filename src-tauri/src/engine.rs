@@ -227,6 +227,12 @@ impl Engine {
             session.respond_join(id, allow);
         }
         self.push();
+        windows::question_done(&self.app);
+    }
+
+    /// True while a computer is waiting to be let in.
+    pub fn has_requests(&self) -> bool {
+        !self.lock().ui.requests.is_empty()
     }
 
     pub fn set_sharing(&self, on: bool) {
@@ -449,13 +455,15 @@ impl Engine {
                     sh.ui.requests.push(RequestView { id, name, os });
                 }
                 self.push();
-                // Bring the window up so the person sees the question.
-                windows::show_main(&self.app);
+                // Bring the screen up so the person sees the question, but
+                // leave the keyboard with whatever they are typing in.
+                windows::show_main_quietly(&self.app);
                 windows::ask_attention(&self.app);
             }
             Event::JoinRequestGone { id } => {
                 self.lock().ui.requests.retain(|r| r.id != id);
                 self.push();
+                windows::question_done(&self.app);
             }
             Event::ClipIncoming { clip } => {
                 let view = ClipView::from_clip(&clip, false, ClipStatus::Receiving);
